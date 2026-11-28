@@ -11,7 +11,7 @@ import sys
 from material_cache import compatibility
 
 root = Path('/work')
-version = '0.57.75'
+version = '0.57.78'
 (root / 'build/switch-runtime/history').mkdir(parents=True, exist_ok=True)
 assert '--seed' in sys.argv, 'supply the validated portable material seed with --seed'
 seed = Path(sys.argv[sys.argv.index('--seed') + 1]).resolve()
@@ -59,7 +59,8 @@ replace(" regs=[]", " from disc_archives import link_disc_archives\\n disc_hooks
 replace(" elf=d/'idx.elf';", """ from menu_profile import link_button_prompts, link_menu_profile
  link_menu_profile(Path('/work'),d,link,next(shlex.split(c) for c in commands if c.endswith('/runtime.c')),b,sdk/'devkitA64/bin/aarch64-none-elf-objcopy')
  link_button_prompts(Path('/work'),d,link,sdk/'devkitA64/bin/aarch64-none-elf-objcopy')
- from particle_guest import link_profile
+ from particle_guest import link_packets, link_profile
+ link_packets(Path('/work'),d,link,sdk/'devkitA64/bin/aarch64-none-elf-gcc')
  link_profile(Path('/work'),d,link,sdk/'devkitA64/bin/aarch64-none-elf-gcc')
  elf=d/'idx.elf';""")
 replace(" handlers=[n for n in table", " assert all(n in table for n in [*disc_hooks,'ngb_encode_menu_profile','ngb_queue_menu_profile','ngb_retail_profile_encoder','ngb_retail_register_sprites','ngb_switch_xy_prompts'])\\n handlers=[n for n in table")
@@ -82,13 +83,13 @@ inputs = [root / 'src/d3d/native_device.inc', root / 'src/d3d/native_material.in
           root / 'src/d3d/gpu/threaded.cpp', root / 'src/d3d/gpu/readback.h', root / 'src/d3d/vk/backend.cpp']
 inputs += [root / 'src/d3d' / n for n in ('native_diag.h','native_diag.inc','native_pacing.h','native_cpu_phases.h')]
 inputs += [root / 'src/d3d' / n for n in ('native_mesh.inc','native_simple.inc','compat/kernel/kernel.h','gpu/prepared.h','gpu/backend.h')]
-inputs += [root / 'packaging/switch/runtime/direct' / n for n in ('native_mesh.inc','native_model.inc','native_render_list.inc','native_model_lights.inc','display.h','display_device.h','presenter.inc','platform.cpp')]
+inputs += [root / 'packaging/switch/runtime/direct' / n for n in ('native_mesh.inc','native_model.inc','native_render_list.inc','native_order_insert.inc','native_model_lights.inc','display.h','display_device.h','presenter.inc','platform.cpp')]
 inputs += [root / 'packaging/switch/runtime' / n for n in ('runtime.c','runtime.h','nv2a_boot.c','identity.c','services.h','direct/hooks.c','direct/output.h','scene/bridge.c')]
 inputs += [root / 'packaging/switch/runtime' / n for n in ('main.c','settings_panel.inc','settings_catalog.h','recomp_settings.h','scanout.c','scanout.h','combat_perf.h','combat_perf.inc','workers.inc')]
 inputs += [root / 'packaging/switch/runtime' / n for n in ('menu_gpu.c','pgraph_boot.c','player_diagnostics.h','diagnostics_flag.h','mission_perf.h','mission_perf.inc')]
 inputs += [experiment / n for n in ('build.py','package.py','material_cache.py','material_guest.py','story_gpu.py','disc_archives.py')]
 inputs += [experiment / 'particle_guest.py', root / 'packaging/switch/runtime/particle_prepare.h',
-           root / 'packaging/switch/runtime/direct/particle_profile.S', root / 'packaging/switch/runtime/matrix.h']
+           root / 'packaging/switch/runtime/direct/particle_profile.S', root / 'packaging/switch/runtime/direct/particle_packets.S', root / 'packaging/switch/runtime/matrix.h']
 inputs += [root / 'packaging/switch/runtime/button_prompts.c', root / 'packaging/switch/runtime/direct/button_prompts.S']
 inputs += [root / 'src/costume_menu.c', root / 'packaging/switch/runtime/costume_pictures.h', root / 'packaging/switch/settings/link.py']
 inputs += [experiment / 'menu_profile.py', root / 'packaging/switch/runtime/menu_profile.inc',

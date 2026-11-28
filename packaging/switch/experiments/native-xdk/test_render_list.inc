@@ -140,6 +140,38 @@ static void test_render_list() {
 }
 
 
+// At the pool limit a sorted insertion can produce a completely one-sided
+// tree. Check the whole guest stack and poll count through that traversal.
+static void test_deep_render_list() {
+    constexpr uint32_t pool=0x950a78, model=0x1201400, count=768;
+    std::vector<uint8_t> expected;
+    uint64_t expected_polls=0;
+    for (bool native : {false,true}) {
+        std::memset(HostPtr(pool,20*count),0,20*count);
+        std::memset(HostPtr(top-16384,16392),0xb6,16392);
+        for (uint32_t i=0;i<count;++i) {
+            uint32_t node=pool+20*i;
+            MEM32(node)=args; MEM32(node+4)=0x1cb260;
+            if (i+1<count) MEM32(node+12)=node+20;
+        }
+        MEM32(args)=0x950140; MEM32(args+8)=model; MEMF(args+16)=1; MEM32(args+20)=0;
+        MEM32(model+8)=0; MEM32(0xd21e48)=1; MEM32(0x977bd4)=0x950140;
+        eax=ecx=edx=0; ebx=17; esi=23; edi=31; g_ebp=5; g_seh_ebp=9;
+        g_df=0; esp=top; MEM32(esp+4)=pool;
+        ngb_guest_polls=0; ngb_poll_mask=63; ngb_pending_dpcs=0;
+        g_icall_trace_idx=g_icall_count=0;
+        if(native) { if(!ngb_direct_render_list()) std::abort(); } else sub_00308D50();
+        if(esp!=top+4 || g_icall_count!=count || model_depth) std::abort();
+        auto* stack=static_cast<const uint8_t*>(HostPtr(top-16384,16392));
+        if(native) {
+            if(expected_polls!=ngb_guest_polls || std::memcmp(stack,expected.data(),expected.size())) std::abort();
+        } else {
+            expected.assign(stack,stack+16392); expected_polls=ngb_guest_polls;
+        }
+    }
+    std::puts("PASS: 768-deep live render list, guest frames, calls and scheduling");
+}
+
 // Empty command slots may combine poll tickets only while no interrupt or
 // worker is due. Let a due poll change the remaining mesh count mid-model.
 static void test_model_polls() {

@@ -272,6 +272,9 @@ int ngb_direct_material_texture(void)
 #include "native_mesh.inc"
 #include "native_model.inc"
 #include "native_render_list.inc"
+#ifdef NGB_NATIVE_XDK
+#include "native_order_insert.inc"
+#endif
 #include "native_model_lights.inc"
 
 void d3d_after(int fn)

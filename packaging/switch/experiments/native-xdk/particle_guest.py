@@ -5,6 +5,13 @@ import re
 import subprocess
 
 
+def link_packets(root, output, link, cc):
+    gate = output / 'particle-packets.o'
+    source = root / 'packaging/switch/runtime/direct/particle_packets.S'
+    subprocess.run([cc, '-c', source, '-o', gate], check=True)
+    link[1:1] = [str(gate), '-Wl,--wrap=ngb_reg_sub_001CA870']
+
+
 def link_profile(root, output, link, cc):
     gate = output / 'particle-profile.o'
     source = root / 'packaging/switch/runtime/direct/particle_profile.S'
@@ -73,7 +80,20 @@ def transform(s):
         label = 'loc_' + start + ': ;'
         s = replace(s, label, label + f'\n    if (particle_model_matrix(ebp, 0x{end}u)) goto loc_{end};')
     s = replace(s, 'loc_00125520: ; ngb_guest_block_poll();',
-                '    if (particle_flat_vertices()) goto loc_0012575E;\n\nloc_00125520: ; ngb_guest_block_poll();')
+                '    if (particle_flat_vertices() || particle_segment_vertices(ebp)) goto loc_0012575E;\n\nloc_00125520: ; ngb_guest_block_poll();')
+    call = 'RECOMP_ABI_CALL(0x003180D0u, sub_003180D0);'
+    site = 'PUSH32(esp, 0x001254EDu); '
+    s = replace(s, site + call, site + 'if (!particle_line_packet()) ' + call)
     state = 'MEM16(ebx + 0xC) = LO16(edx);\n    g_ebp = ebp;'
     s = replace(s, state, state.replace('    g_ebp', '    if (particle_view_position(ebp)) goto loc_00125845;\n    g_ebp'))
-    return s
+    return s + """
+// Called from the shared register-ABI entry, with all seven guest registers
+// still resident in ARM registers. A declined packet leaves them untouched.
+__attribute__((visibility("hidden"))) int particle_submit_model(void)
+{
+    if (!particle_model_packet()) return 0;
+    RECOMP_ABI_CALL(0x00308BC0u, sub_00308BC0);
+    particle_model_packet_return();
+    return 1;
+}
+"""

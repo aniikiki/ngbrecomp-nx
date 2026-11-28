@@ -111,6 +111,8 @@ elif sys.argv[1] == 'host':
         prologue_flags = [f'-DNGB_PROLOGUE_START={start}', f'-DNGB_PROLOGUE_CAPTION={caption}',
                           '-DNGB_PROLOGUE_CLEAR=ngb_reg_sub_00231EB0']
         link_disc_archives(root, out, link)
+        from particle_guest import link_packets
+        link_packets(root, out, link, "cc")
         from menu_profile import link_button_prompts, link_menu_profile
         link_menu_profile(root, out, link, next(c for c in commands if c[-1].endswith('/runtime_test.c')), host, 'objcopy')
         link_button_prompts(root, out, link, 'objcopy')
@@ -159,7 +161,7 @@ elif sys.argv[1] == 'host':
         return str(obj)
     driver = (experiment / 'replay.c').read_text()
     if diagnostics:
-        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.75,'))
+        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.78,'))
     runtime_source = (runtime / 'runtime.c').read_text().replace('RECOMP_TLS RecompRegs g_regs;', 'RecompRegs g_regs;')
     runtime_source = runtime_source.replace('        ngb_menu_draw(cursor);', '        extern void replay_unlock(uint32_t); replay_unlock(g_ebx);\n        ngb_menu_draw(cursor);')
     (sources / 'native-runtime.inc').write_text(runtime_source)
@@ -175,7 +177,7 @@ elif sys.argv[1] == 'host':
         ('scanout.c', None, ()),
         ('vm.c', (full / 'vm.c').read_text(), ()),
         ('contiguous.c', (full / 'contiguous.c').read_text(), ()),
-        ('direct/hooks.c', None, ('-include', str(runtime / 'switch_guest_regs.h'))),
+        ('direct/hooks.c', None, ('-DNGB_NATIVE_XDK', '-include', str(runtime / 'switch_guest_regs.h'))),
         ('hle.cpp', None, test_flags),
         ('threaded.cpp', None, ()), ('gpu/shaders.cpp', None, ()),
         ('direct/platform.cpp', None, ()),
@@ -213,9 +215,9 @@ elif sys.argv[1] == 'host':
     inputs += [root / 'src/d3d' / n for n in ('native_diag.h','native_diag.inc','native_pacing.h','native_cpu_phases.h')]
     inputs += [root / 'src/d3d/vk/cache_writer.h']
     inputs += [root / 'src/d3d' / n for n in ('native_mesh.inc','native_simple.inc','compat/kernel/kernel.h','gpu/prepared.h','gpu/backend.h')]
-    inputs += [runtime / 'direct' / n for n in ('native_mesh.inc','native_model.inc','native_render_list.inc','disc_archives.S','menu_profile.S','button_prompts.S')]
+    inputs += [runtime / 'direct' / n for n in ('native_mesh.inc','native_model.inc','native_render_list.inc','native_order_insert.inc','disc_archives.S','menu_profile.S','button_prompts.S')]
     inputs += [runtime / 'button_prompts.c']
-    inputs += [runtime / 'particle_prepare.h', runtime / 'matrix.h', runtime / 'direct/particle_profile.S', experiment / 'particle_guest.py']
+    inputs += [runtime / 'particle_prepare.h', runtime / 'matrix.h', runtime / 'direct/particle_profile.S', runtime / 'direct/particle_packets.S', experiment / 'particle_guest.py']
     inputs += [runtime / n for n in ('workers.inc','diagnostics_flag.h','combat_perf.h','combat_perf.inc','files.c','files.h','files_bridge.c','files_bridge.h','disc_reads.inc','disc_names.inc','ohci_boot.c','ohci_boot.h','opening_movie.c','prologue_stream.inc','menu_profile.inc')]
     inputs += [runtime / n for n in ('movie_audio.inc','audio_output.h','audio_output.inc')]
     if diagnostics:

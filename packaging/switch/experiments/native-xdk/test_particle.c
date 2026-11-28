@@ -10,7 +10,11 @@ unsigned ngb_pending_dpcs, ngb_poll_mask;
 uint32_t ngb_reg_recent[32], ngb_reg_current_va;
 unsigned char *ngb_fast_ram, **ngb_guest_banks[64];
 uint16_t ngb_fast_page_bytes[1u << 20];
-uintptr_t ngb_guest_scalar_fallback(uint32_t a, size_t n) { assert(a <= NGB_RAM_BYTES - n); return (uintptr_t)(ngb_fast_ram + a); }
+uintptr_t ngb_guest_pointer(uint32_t a, size_t n) {
+    if (a <= NGB_RAM_BYTES - n) return (uintptr_t)(ngb_fast_ram + a);
+    void *mapped = ngb_ram_span(a,n); assert(mapped); return (uintptr_t)mapped;
+}
+uintptr_t ngb_guest_scalar_fallback(uint32_t a, size_t n) { return ngb_guest_pointer(a,n); }
 void *ngb_guest_high_vector(uint32_t a) { (void)a; abort(); }
 void ngb_vector_read_slow(uint32_t a, uint32_t v[4]) { memcpy(v,ngb_fast_ram+a,16); }
 void ngb_vector_write_slow(uint32_t a, const uint32_t v[4]) { memcpy(ngb_fast_ram+a,v,16); }
@@ -26,7 +30,15 @@ static void checkpoint(uint32_t va) {
 static void sub_002FE0E0(void) { abort(); }
 static void sub_002EB2F0(void) { abort(); }
 static void sub_000FEFE0(void) { abort(); }
+#undef RECOMP_ITAIL
+#define RECOMP_ITAIL(target) abort()
+#undef RECOMP_SPIN
+#define RECOMP_SPIN(target) abort()
+static void sub_00308CE0(void) { abort(); }
+static void sub_00011110(void) { abort(); }
+static void sub_001CA850(void) { abort(); }
 #include "reference.inc"
+#include "direct/native_order_insert.inc"
 
 enum { node=0x610000, world=0x950180, camera=0x977ce0, matrix_slot=0x950440, stack=0x1101000 };
 struct Output {
@@ -55,9 +67,160 @@ static void seed(unsigned trial) {
     ngb_poll_mask=63; ngb_guest_polls=trial%60; ngb_reg_entries=80+trial;
     memset(ngb_reg_recent,0x35,sizeof ngb_reg_recent); ngb_reg_current_va=0x55555555;
 }
+/* Compare the live tree, every spilled word and all registers. Equal keys,
+ * signed depths, unordered floats and left/right chains share this producer. */
+static void test_order_insert(void)
+{
+    enum { pool = 0x950a78, count = 19, sp = stack + 0x800, descriptor = sp + 16 };
+    static unsigned char *pages[NGB_RAM_BYTES / 4096];
+    ngb_guest_banks[0] = pages;
+    pages[sp >> 12] = ngb_fast_ram + (sp & ~4095u);
+    const uint32_t keys[] = {0, 0x80000000, 0x3f800000, 0xbf800000, 0x7fc01234, 0xffffffff};
+    const uint32_t modes[] = {0x308c6d, 0x308c8e, 0x308cb9};
+    for (unsigned trial = 0; trial < 120; ++trial) {
+        struct Output expected = {0}, got = {0};
+        unsigned char before[512], reference[512], nodes[count * 20];
+        for (unsigned native = 0; native < 2; ++native) {
+            seed(trial); esp = sp; ngb_guest_polls = 0; ngb_poll_mask = 255;
+            MEM32(0x308cc4 + 4 * (trial % 5)) = modes[(trial / 5) % 3];
+            MEM32(esp + 4) = 0; MEM32(esp + 8) = descriptor; MEM32(esp + 12) = trial % 5;
+            MEM32(0x954724) = pool;
+            memset(ngb_fast_ram + sp - sizeof before, 0xba, sizeof before);
+            memset(ngb_fast_ram + pool, 0xc7, sizeof nodes);
+            for (unsigned j = 0; j < count; ++j) {
+                MEM32(descriptor) = j; MEM32(descriptor + 4) = 0x1cb260;
+                MEM32(descriptor + 8) = keys[(trial * 17 + ((trial & 1) ? j : j * j)) % 6];
+                ngb_guest_polls &= 63; esp = sp;
+                if (native) assert(ngb_direct_order_insert()); else sub_00308BF0();
+                assert(esp == sp + 4);
+                MEM32(sp + 4) = eax;
+            }
+            assert(MEM32(0x954724) == pool + sizeof nodes);
+            if (!native) {
+                snapshot(&expected);
+                memcpy(reference, ngb_fast_ram + sp - sizeof reference, sizeof reference);
+                memcpy(nodes, ngb_fast_ram + pool, sizeof nodes);
+            } else {
+                snapshot(&got);
+                assert(!memcmp(&got, &expected, sizeof got));
+                assert(!memcmp(reference, ngb_fast_ram + sp - sizeof reference, sizeof reference));
+                assert(!memcmp(nodes, ngb_fast_ram + pool, sizeof nodes));
+            }
+        }
+        esp = sp; ngb_poll_mask = 3; ngb_guest_polls = 3;
+        memcpy(before, ngb_fast_ram + sp - sizeof before, sizeof before);
+        assert(!ngb_direct_order_insert() && esp == sp);
+        assert(!memcmp(before, ngb_fast_ram + sp - sizeof before, sizeof before));
+    }
+}
+/* Run the full publication and enqueue routines from the original guest.
+ * Include stack alignment, live asset lookup, matrix copies and the tree key. */
+static void test_packets(void)
+{
+    enum { graphics_asset=0x84001000, handle=0x950790, pool=0x950a78 };
+    static unsigned char page[4096], *pages[16384];
+    ngb_guest_banks[graphics_asset>>26] = pages; pages[1] = page;
+    MEMF(0x4148c8) = 1; MEM32(0xd21e48) = 1;
+    MEM32(0x308cc4+12) = 0x308cb9;
+    for (unsigned trial=0; trial<32; ++trial) {
+        uint32_t asset = (trial & 8) ? graphics_asset : (trial & 16) ? node+0x3000 : stack+0x2800;
+        uint32_t model = asset+0x300;
+        MEM32(handle) = asset; MEM32(asset+24) = 32; MEM32(asset+32) = asset+64;
+        MEM32(asset+64+24) = 32; MEM32(asset+64+32+12) = model;
+        MEM32(model+8) = 1; MEM32(model+16) = 0x800;
+        MEMF(model+128) = -2; MEMF(model+132) = .5f;
+        MEMF(model+136) = .03125f; MEMF(model+140) = -1;
+        struct PacketResult {
+            RecompRegs regs; uint32_t history[32], current; uint64_t polls, entries;
+            unsigned char frame[192], item[24], matrix[64], leaf[20];
+        } control={0}, candidate={0};
+        for (unsigned native=0; native<2; ++native) {
+            seed(trial); ngb_guest_polls=0; g_df=0;
+            esp=stack+256+4*(trial%4);
+            memset(ngb_fast_ram+esp-160,0xee,192);
+            uint32_t world_ptr=trial&1 ? world : (trial&4) ? node+0x1000 : esp+64;
+            for (unsigned j=0;j<16;++j) {
+                MEMF(world_ptr+j*4)=(float)((int)j-3)*(trial+1)*.3f;
+                MEMF(camera+j*4)=(float)((int)j-7)*.13f;
+            }
+            MEM32(esp+4)=handle; MEM32(esp+8)=trial&2 ? node : 0;
+            MEM32(esp+12)=world_ptr; MEMF(esp+16)=.25f+trial*.01f; MEM32(esp+20)=0;
+            eax=3; MEM32(0xbcd2f0)=trial; MEM32(0x977108)=trial;
+            MEM32(0x9546a4)=0; MEM32(0x954724)=pool;
+            uint32_t entry=esp;
+            if (native) {
+                RecompRegs before=g_regs;
+                MEMF(model+140)=0.5f; assert(!particle_model_packet()); MEMF(model+140)=-1;
+                MEM32(0xbcd2f0)=383; assert(!particle_model_packet()); MEM32(0xbcd2f0)=trial;
+                MEM32(0x977108)=2048; assert(!particle_model_packet()); MEM32(0x977108)=trial;
+                ngb_pending_dpcs=1; assert(!particle_model_packet()); ngb_pending_dpcs=0;
+                MEM32(esp+12)=esp-64; assert(!particle_model_packet()); MEM32(esp+12)=world_ptr;
+                assert(!memcmp(&before,&g_regs,sizeof before) && ngb_guest_polls==0);
+                assert(particle_model_packet()); sub_00308BC0(); particle_model_packet_return();
+            } else sub_001CA870();
+            assert(esp==entry+4 && MEM32(0xbcd2f0)==trial+1 && MEM32(0x977108)==trial+1 &&
+                   MEM32(0x9546a4)==pool);
+            struct PacketResult *res=native?&candidate:&control;
+            res->regs=g_regs; res->polls=ngb_guest_polls; res->entries=ngb_reg_entries; res->current=ngb_reg_current_va;
+            memcpy(res->history,ngb_reg_recent,128); memcpy(res->frame,ngb_fast_ram+entry-160,192);
+            memcpy(res->item,ngb_fast_ram+0x8c2558+24*trial,24);
+            memcpy(res->matrix,ngb_fast_ram+0x957100+64*trial,64);
+            memcpy(res->leaf,ngb_fast_ram+pool,20);
+        }
+        if (memcmp(&control,&candidate,sizeof control)) {
+            for (size_t j=0;j<sizeof control;++j) if (((unsigned char*)&control)[j] != ((unsigned char*)&candidate)[j])
+                fprintf(stderr,"model packet trial %u byte %zu: %02x vs %02x\n",trial,j,((unsigned char*)&control)[j],((unsigned char*)&candidate)[j]);
+            abort();
+        }
+    }
+    for (unsigned n=1;n<=16;++n) {
+        struct Output control={0}, candidate={0};
+        uint32_t item=0x9b0490+20*n;
+        unsigned char desc[20];
+        for (unsigned native=0;native<2;++native) {
+            seed(n); ngb_guest_polls=0; esi=n;
+            MEM32(0x9ac484)=n; MEM32(0x9ac488)=3*n;
+            memset(ngb_fast_ram+item,0xcf,20);
+            if (native) { assert(particle_line_packet()); snapshot(&candidate); }
+            else { sub_003180D0(); snapshot(&control); memcpy(desc,ngb_fast_ram+item,20); }
+            assert(MEM32(0x9ac484)==n+1 && MEM32(0x9ac488)==7*n);
+        }
+        assert(!memcmp(&control,&candidate,sizeof control) && !memcmp(desc,ngb_fast_ram+item,20));
+    }
+    ngb_guest_polls=63; assert(!particle_model_packet() && !particle_line_packet());
+}
+static void test_segment(void)
+{
+    const uint32_t item=node+0x500, vertices=stack+0x400, bp=stack+0x80;
+    for (unsigned trial=0;trial<256;++trial) {
+        struct Output control={0},candidate={0}; unsigned char expected[32], scratch[64];
+        for (unsigned native=0;native<2;++native) {
+            seed(trial); ngb_guest_polls=0; esp+=4*(trial%4);
+            ebx=item; edi=node; eax=0; edx=node+8;
+            g_fp_top=trial%8; g_fp_control_word=((trial%4)<<10)|((trial&4)?0x300:0);
+            for (unsigned i=0;i<8;++i) g_fp_stack[i]=11+i;
+            MEM32(item)=vertices; MEM8(node+0x230)=(trial&8)?0x61:0x15;
+            MEM16(node+0x218)=1+trial%21; MEM32(node+0x210)=trial%(1+MEM16(node+0x218));
+            MEM16(node+0x21e)=2; MEMF(0x414920)=255; MEMF(0x4148c8)=1;
+            MEM32(esp+0x1c)=edx; MEM32(esp+0x20)=MEM32(esp+0x24)=0; MEMF(esp+0x28)=1;
+            memset(ngb_fast_ram+esp-64,0xbb,64); memset(ngb_fast_ram+vertices,0x31,32);
+            if (native) {
+                assert(particle_segment_vertices(bp)); snapshot(&candidate);
+                assert(!memcmp(expected,ngb_fast_ram+vertices,32) && !memcmp(scratch,ngb_fast_ram+esp-64,64));
+            } else {
+                ref_segment(bp); snapshot(&control);
+                memcpy(expected,ngb_fast_ram+vertices,32); memcpy(scratch,ngb_fast_ram+esp-64,64);
+            }
+        }
+        assert(!memcmp(&control,&candidate,sizeof control));
+    }
+}
 int main(void) {
     ngb_fast_ram=calloc(1,NGB_RAM_BYTES); assert(ngb_fast_ram);
     for(unsigned i=0;i<NGB_RAM_BYTES/4096;i++) ngb_fast_page_bytes[i]=4096;
+    test_order_insert();
+    test_packets();
+    test_segment();
     for(unsigned trial=0;trial<128;trial++) for(unsigned which=0;which<4;which++) {
         const uint32_t bp=stack+0x80; struct Output ref={0}, got={0};
         seed(trial);
@@ -128,6 +291,6 @@ int main(void) {
     }
     seed(1); ngb_pending_dpcs=1;
     assert(!particle_three_calls_ready() && !particle_flat_vertices() && !particle_view_position(stack));
-    puts("PASS particle arithmetic, matrix stack, scheduling, vertex bounds and overlap");
+    puts("PASS particle publication, ordered insertion, arithmetic, matrix stack, scheduling and vertex bounds");
     free(ngb_fast_ram);
 }

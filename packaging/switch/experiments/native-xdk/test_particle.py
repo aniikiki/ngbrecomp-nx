@@ -17,6 +17,8 @@ def function(unit, address):
 reference = [function(unit, label) for unit, label in [
     (0,'000111F0'), (28,'00305CA0'), (28,'00305B90'), (28,'003058E0'), (28,'00305950'), (29,'00328232'),
     (15,'001BD9B0'), (15,'001BDD10')]]
+reference += [function(u, a) for u, a in [(28,'00308BF0'), (28,'00308BC0'), (5,'00077270'),
+             (16,'001CB730'), (16,'001CA870'), (29,'003180D0'), (37,'0036FDB8')]]
 unit = (gen / 'recomp_0009.c').read_text()
 for name, begin, end in [
     ('move','loc_00124812: ;','    edi = MEM32(esi + 0x210);'),
@@ -26,9 +28,17 @@ for name, begin, end in [
     start = unit.index(begin) + len(begin)
     reference.append('static void ref_' + name + '(uint32_t ebp) {\n' + unit[start:unit.index(end, start)] + '\n}')
 
+# Keep all original colour branches, x87 conversion, loops and scheduling in
+# the control. Only the entry and exit of the extracted vertex loop are glued.
+source = function(9, '00125480')
+declarations = source[source.index('    int _flags'):source.index('loc_00125480:')]
+loop = source[source.index('loc_00125520:'):source.index('loc_0012575E:')]
+reference.append('static void ref_segment(uint32_t ebp) {\n' + declarations + loop + '\n}\n'
+                 '#undef fp_push\n#undef fp_pop\n#undef fp_top\n#undef fp_st\n#undef fp_st1')
+
 with tempfile.TemporaryDirectory() as temp:
     out = Path(temp)
     (out / 'reference.inc').write_text('\n'.join(reference))
     subprocess.run([os.environ.get('CC','cc'), '-std=gnu11', '-O2', '-fno-strict-aliasing', '-ffp-contract=off',
-                    '-I'+str(gen), '-I'+str(runtime), '-I'+str(out), here/'test_particle.c', '-o', out/'check'], check=True)
+                    '-I'+str(gen), '-I'+str(runtime), '-I'+str(out), here/'test_particle.c', '-lm', '-o', out/'check'], check=True)
     subprocess.run([out/'check'], check=True)

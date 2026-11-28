@@ -77,7 +77,7 @@ def build(root, out):
     # entry. Only the original function's label/size are renamed; its body and
     # cold partition stay byte-for-byte available to the ABBA control.
     entries = [('0030BCA0', 'mesh'), ('003078B0', 'model'), ('00307A10', 'model_filtered'),
-               ('00308D50', 'render_list')]
+               ('00308D50', 'render_list'), ('00308BF0', 'order_insert')]
     for address, label in entries:
         public = 'ngb_reg_sub_' + address
         reference_label = public + '_reference'
@@ -92,7 +92,7 @@ def build(root, out):
         # Recursive control calls use GCC's local alias. Keep them on the
         # retained traversal when the public entry falls back.
         alias = f'.set\tsub_{address}.localalias,{public}\n'
-        if label == 'render_list':
+        if label in ('render_list', 'order_insert'):
             assert source.count(alias) == 1
             source = source.replace(alias, alias.replace(public, reference_label))
         bridges.append(f'''

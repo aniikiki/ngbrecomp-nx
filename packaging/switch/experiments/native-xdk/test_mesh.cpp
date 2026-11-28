@@ -188,6 +188,7 @@ int main() {
     test_mesh_callback();
     test_model_lights();
     test_render_list();
+    test_deep_render_list();
     test_model_polls();
     test_texture_stage_poll();
     std::mt19937 rng(0x577);

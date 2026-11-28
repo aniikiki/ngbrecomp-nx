@@ -169,20 +169,30 @@ static void render_lit_model(void)
     esp += 4;
 }
 
-/* The ordered render tree is live guest memory. A callback can relink the
- * list, so visit children first and read the next link only after dispatch. */
+/* Consume successive child links on the game stack. The return frames stay
+ * visible to the scheduler. After every draw, reread the sibling link so a
+ * callback can relink the tree before the next draw is selected. */
 static void render_list_walk(int *owns_state)
 {
+    unsigned depth = 0;
     RECOMP_ENTRY(0x00308D50u);
     PUSH32(esp, esi);
     esi = MEM32(esp + 8);
-    while (esi) {
-        mesh_poll();
-        eax = MEM32(esi + 12);
-        PUSH32(esp, eax);
-        PUSH32(esp, 0x00308D69u);
-        render_list_walk(owns_state);
-
+    for (;;) {
+        while (esi) {
+            mesh_poll();
+            eax = MEM32(esi + 12);
+            PUSH32(esp, eax);
+            PUSH32(esp, 0x00308D69u);
+            RECOMP_ENTRY(0x00308D50u);
+            PUSH32(esp, esi);
+            esi = MEM32(esp + 8);
+            ++depth;
+        }
+        POP32(esp, esi);
+        esp += 4;
+        if (!depth) return;
+        --depth;
         ecx = MEM32(esi);
         uint32_t before = esp;
         PUSH32(esp, ecx);
@@ -214,8 +224,6 @@ static void render_list_walk(int *owns_state)
         esi = MEM32(esi + 16);
         esp += 8;
     }
-    POP32(esp, esi);
-    esp += 4;
 }
 
 int ngb_direct_render_list(void)

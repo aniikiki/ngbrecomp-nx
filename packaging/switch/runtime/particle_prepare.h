@@ -220,3 +220,206 @@ static inline int particle_flat_vertices(void)
     ngb_guest_polls += 2u * count;
     return 1;
 }
+
+/* Asset tables can live in heap memory or in contiguous graphics memory.
+ * Only inspect ordinary mappings, outside the prospective guest call frame. */
+static inline const uint32_t *particle_asset_words(uint32_t address, unsigned bytes)
+{
+    if (address & 3) return NULL;
+    if (address >= 0x84000000u && address < 0x88000000u)
+        return (const uint32_t *)ngb_ram_span(address, bytes);
+    if (address < 0x8000u || address > NGB_RAM_BYTES - bytes ||
+        !particle_disjoint(address, bytes, esp - 128, 128)) return NULL;
+    return (const uint32_t *)particle_span(address, bytes);
+}
+
+/* Publish a fading model with a single ordered callback. A negative bounding
+ * radius is the game's explicit unconditional-visibility case. It still uses
+ * both transforms to calculate the very same floating-point depth key. */
+static inline int particle_model_packet(void)
+{
+    if (g_df || !ngb_fast_ram || !particle_quiet_polls(4) || ngb_reg_entries < 48 ||
+        ngb_reg_entries > UINT64_MAX - 3 || esp < NGB_VM_BEGIN + 128 ||
+        esp > NGB_RAM_BYTES - 24 || (esp & 3) || (int32_t)MEM32(0xd21e48) > 1) return 0;
+    uint32_t bottom = ((esp - 48) & ~15u) - 64;
+    unsigned char *frame = particle_span(bottom, esp + 24 - bottom);
+    if (!frame) return 0;
+    uint32_t *sp = (uint32_t *)(frame + esp - bottom);
+    uint32_t handle = sp[1], world = sp[3];
+    float opacity;
+    memcpy(&opacity, sp + 4, 4);
+    const uint32_t *resource = particle_asset_words(handle, 4);
+    if (!resource || !(opacity > 0 && opacity < MEMF(0x4148c8)) ||
+        world < 0x8000u || world > NGB_RAM_BYTES - 64 ||
+        !particle_disjoint(world, 64, bottom, esp - bottom)) return 0;
+    const void *matrix = particle_span(world, 64);
+    if (!matrix) return 0;
+    uint32_t asset = *resource;
+    const uint32_t *offset = particle_asset_words(asset + 24, 4);
+    if (!offset) return 0;
+    const uint32_t *table = particle_asset_words(asset + *offset, 4);
+    if (!table) return 0;
+    uint32_t models = *table;
+    offset = particle_asset_words(models + 24, 4);
+    if (!offset) return 0;
+    const uint32_t *entry = particle_asset_words(models + *offset + 4 * eax, 4);
+    if (!entry) return 0;
+    uint32_t model = *entry;
+    const uint32_t *flags = particle_asset_words(model + 16, 4);
+    const uint32_t *bounds = particle_asset_words(model + 128, 16);
+    if (!flags || (*flags & 0xff0000) || !bounds) return 0;
+    float sphere[4];
+    memcpy(sphere, bounds, sizeof sphere);
+    if (!(sphere[3] < 0)) return 0;
+    uint32_t item_index = MEM32(0xbcd2f0), matrix_index = MEM32(0x977108);
+    if (item_index >= 383 || matrix_index >= 2048) return 0;
+
+    uint32_t saved = 0x957100 + matrix_index * 64;
+    uint32_t item = 0x8c2558 + item_index * 24;
+    if (!particle_disjoint(world, 64, saved, 64) || !particle_disjoint(world, 64, 0xbcd2f0, 4) ||
+        !particle_disjoint(model + 16, 4, saved, 64) || !particle_disjoint(model + 16, 4, item, 24) ||
+        !particle_disjoint(model + 16, 4, 0x977108, 4) || !particle_disjoint(model + 16, 4, 0xbcd2f0, 4)) return 0;
+    NgbMatrixRow m[4], view[4];
+    memcpy(m, matrix, sizeof m);
+    memcpy(view, ngb_fast_ram + 0x977ce0, sizeof view);
+    NgbMatrixRow center = ((sphere[0] * m[0] + m[3]) + sphere[1] * m[1]) + sphere[2] * m[2];
+    NgbMatrixRow point = ((center[0] * view[0] + view[3]) + center[1] * view[1]) + center[2] * view[2];
+    for (unsigned i = 0; i < 4; ++i) if (!__builtin_isfinite(point[i])) return 0;
+
+    uint32_t packet[] = {saved, handle, model, eax, sp[4], sp[2]};
+    memcpy(ngb_fast_ram + saved, m, sizeof m);
+    memcpy(ngb_fast_ram + item, packet, sizeof packet);
+    MEM32(0x977108) = matrix_index + 1;
+    MEM32(0xbcd2f0) = item_index + 1;
+
+    // Preserve the now-dead scratch words too. An original callback may run
+    // at the very next checkpoint and inspect its caller's registers/stack.
+    uint32_t point_address = bottom + 32;
+    memcpy(frame + 4, sphere + 3, 4);
+    memcpy(frame + 8, &point_address, 4);
+    memcpy(frame + 12, &point_address, 4);
+    memcpy(frame + 32, &point, 16);
+    sp[-12] = g_ebp;
+    sp[-11] = model;
+    sp[-10] = 0x001ca9a6;
+    sp[-9] = esp - 12;
+    sp[-8] = edi; sp[-7] = esi; sp[-6] = g_seh_ebp; sp[-5] = ebx;
+    float depth = point[2];
+    memcpy(sp - 4, &depth, 4);
+    sp[-3] = item; sp[-2] = 0x001cb260; sp[-1] = sp[-4];
+    g_ebp = g_seh_ebp = esp - 48;
+    ebx = eax; esi = item; edi = model;
+    eax = 3; ecx = sp[5]; edx = esp - 12; esp -= 40;
+    xmm0 = XMM_SCALAR(MEMF(0x4148c8)); xmm1 = XMM_SCALAR(opacity);
+    memcpy(&xmm2, &point, 16); xmm3 = XMM_ZERO();
+    particle_finish_calls(0x001ca870, 0x001cb730, 0x00077270);
+    ++ngb_guest_polls;  // The matrix allocator has a second checkpoint.
+    return 1;
+}
+
+static inline void particle_model_packet_return(void)
+{
+    esp += 4;
+    POP32(esp, edi); POP32(esp, esi);
+    esp += 4;  // Original local EBP is discarded on return.
+    POP32(esp, ebx);
+    esp += 20;
+}
+
+/* Reserve the game's native-width line descriptor and all of its endpoint
+ * storage together. The colour program can then fill that exact memory. */
+static inline int particle_line_packet(void)
+{
+    if (!ngb_fast_ram || !particle_quiet_polls(2) || ngb_reg_entries < 48 ||
+        ngb_reg_entries == UINT64_MAX || (esp & 3) || esp < NGB_VM_BEGIN + 4 ||
+        !esi || esi > 16) return 0;
+    uint32_t *spill = (uint32_t *)particle_span(esp - 4, 4);
+    uint32_t slot = MEM32(0x9ac484), words = MEM32(0x9ac488);
+    if (!spill || slot >= 255 || words >= 4096 - esi * 4) return 0;
+    uint32_t item = 0x9b0490 + 20 * slot;
+    uint32_t vertices = 0x9ac490 + 4 * words;
+    *spill = edi;
+    MEM32(0x9ac488) = ecx = words + esi * 4;
+    MEM32(item) = edx = vertices;
+    MEM16(item + 14) = MEM16(item + 16) = (uint16_t)esi;
+    MEM32(0x9ac484) = slot + 1;
+    eax = item; esp += 4;
+    ngb_reg_recent[ngb_reg_entries++ & 31] = ngb_reg_current_va = 0x003180d0;
+    ngb_guest_polls += 2;
+    return 1;
+}
+
+/* Lifetime, age and packed colour are bounded integers. Their products and
+ * non-zero differences fit in the ordinary float exponent range. */
+static inline double particle_fade_precision(double value)
+{
+    return (g_fp_control_word & 0x300u) ? value : (double)(float)value;
+}
+
+/* Two-point trails use a lifetime fade at the first endpoint and zero weight
+ * at the second. Some also paint the tip red. Compute both endpoint colours
+ * from the live record before publishing either vertex. */
+static inline int particle_segment_vertices(uint32_t bp)
+{
+    if (!particle_image(edi, 0x231) || !particle_image(ebx, 4) ||
+        esp < NGB_VM_BEGIN + 64 || esp > NGB_RAM_BYTES - 0x2c ||
+        (esp & 3) || !particle_quiet_polls(8) || ngb_reg_entries < 48 ||
+        ngb_reg_entries > UINT64_MAX - 2 || MEM16(edi + 0x21e) != 2) return 0;
+    unsigned style = MEM8(edi + 0x230);
+    if (style == 0x62 || style == 0x0f || style == 0x1d || style == 0xa7 || style == 0x24) return 0;
+    uint32_t scratch = (esp - 8 - 32) & ~15u;
+    unsigned char *frame = particle_span(scratch, esp + 0x2c - scratch);
+    if (!frame || MEMF(esp + 0x28) != 1.f || MEMF(0x4148c8) != 1.f || MEMF(0x414920) != 255.f) return 0;
+    uint32_t vertices = MEM32(ebx), age = MEM32(edi + 0x210);
+    int lifetime = SMEM16(edi + 0x218);
+    unsigned char *out = particle_span(vertices, 32);
+    if (!out || lifetime <= 0 || age > (unsigned)lifetime ||
+        !particle_disjoint(vertices, 32, edi, 0x231) || !particle_disjoint(vertices, 32, ebx, 4) ||
+        !particle_disjoint(vertices, 32, scratch, esp + 0x2c - scratch) ||
+        !particle_disjoint(vertices, 32, 0x4148c8, 4) || !particle_disjoint(vertices, 32, 0x414920, 4)) return 0;
+
+    double inverse = particle_fade_precision(1.0 / lifetime);
+    double fade = particle_fade_precision(1.0 - particle_fade_precision(inverse * age));
+    if (!(fade >= 0 && fade <= 1) || __builtin_signbit(fade)) return 0;
+    uint32_t rgb = MEM32(edi + 0x20c) & 0xffffff;
+    unsigned polls = 6;
+    for (unsigned i = 0; i < 2; ++i) {
+        double weight = particle_fade_precision(fade * (1.0 - i));
+        double scaled = particle_fade_precision(weight * 255.0);
+        int64_t rounded = recomp_fist(scaled, g_fp_control_word, 64);
+        double residue = particle_fade_precision(scaled - (double)rounded);
+        float stored = (float)scaled;
+        memcpy(frame + 0x10, &rounded, 8);
+        memcpy(frame + 0x18, &stored, 4);
+        if (rounded) {
+            float fraction = (float)residue;
+            memcpy(frame, &fraction, 4);
+            ++polls;
+        }
+        g_fp_stack[(g_fp_top - 1) & 7] = rounded ? residue : scaled;
+        g_fp_stack[(g_fp_top - 2) & 7] = (double)rounded;
+        // The original CRT corrects the rounded result using the sign bit
+        // of the single-precision residue, including a negative zero.
+        uint32_t alpha = (uint32_t)rounded - (rounded && __builtin_signbit((float)residue) ? 1u : 0u);
+        esi = (alpha << 24) | rgb;
+        float vertex_weight = (float)weight;
+        if (style == 0x61 && i) {
+            vertex_weight *= 255.f;
+            xmm0 = XMM_SCALAR(vertex_weight);
+            esi = 0x00fd0202;
+        }
+        MEMF(esp + 0x18) = vertex_weight;
+        memcpy(out + i * 16, ngb_fast_ram + edi + i * 16, 12);
+        uint32_t colour = esi;
+        memcpy(out + i * 16 + 12, &colour, 4);
+    }
+    MEM32(esp - 8) = bp; MEM32(esp - 4) = 0x0012557b;
+    uint32_t cursor[] = {edi + 40, 2, 32};
+    memcpy(ngb_fast_ram + esp + 0x1c, cursor, sizeof cursor);
+    eax = 32; ecx = edx = 2;
+    g_ebp = g_seh_ebp = esp - 8;
+    for (unsigned i = 0; i < 2; ++i) ngb_reg_recent[ngb_reg_entries++ & 31] = 0x0036fdb8;
+    ngb_reg_current_va = 0x0036fdb8;
+    ngb_guest_polls += polls;
+    return 1;
+}
