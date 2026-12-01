@@ -40,6 +40,7 @@
 #include "gpu/headers.h"
 #ifdef NGB_DIRECT3D
 #include "gpu/shaders.h"
+#include "gpu/texture.h"
 #endif
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
@@ -140,7 +141,28 @@ struct HeaderSend {
 struct ParticleIndices {
     uint32_t offset = 0, count = 0;
     IndexBounds bounds{};
+    uint16_t quad = 0; // one-based topology for indices drawn from four local vertices
+    bool Same(const ParticleIndices& other) const {
+        return quad == other.quad && count == other.count && offset == other.offset;
+    }
 };
+// Four local vertices have only 256 possible ordered strips, including
+// degenerates. Keep their exact winding and fetch bounds across batches.
+struct QuadTopology {
+    std::array<uint16_t, 4> indices{};
+    IndexBounds bounds{};
+};
+static constexpr auto quad_topologies = [] {
+    std::array<QuadTopology, 256> table{};
+    for (unsigned key = 0; key < table.size(); ++key) {
+        auto& mesh = table[key];
+        for (unsigned i = 0; i < 4; ++i) mesh.indices[i] = (key >> (2 * i)) & 3;
+        auto [low, high] = std::minmax_element(mesh.indices.begin(), mesh.indices.end());
+        mesh.bounds = {*low, *high};
+    }
+    return table;
+}();
+
 struct ParticleStrip {
     State::Stream stream;
     uint32_t texture, first, count;
@@ -809,7 +831,17 @@ private:
     static bool CanInstanceBillboards(const State& s) {
         if (s.vs_handle != 0x142 || s.ps || s.rs[kRsLighting] || s.rs[kRsVertexBlend] ||
             !s.rs[kRsZEnable] || !s.simple[kMBlendEnable / 4] || s.simple[kMSrcBlend / 4] != 0x302 ||
-            s.simple[kMDestBlend / 4] != 1 || s.simple[kMBlendOp / 4] != 0x8006) return false;
+            (s.simple[kMDestBlend / 4] != 1 && s.simple[kMDestBlend / 4] != 0x303) ||
+            s.simple[kMBlendOp / 4] != 0x8006) return false;
+        // The two-stage BC3 path clips each strip to its own screen rectangle
+        // and may discard one transparent instance. Keep those draws individual.
+        if (s.simple[kMDestBlend / 4] == 0x303 && s.textures[0] && !s.tss[0][kTssTextureTransformFlags] &&
+            s.tss[0][kTssColorOp] == 4 && s.tss[0][kTssColorArg1] == 2 &&
+            s.tss[1][kTssColorOp] == 4 && s.tss[1][kTssColorArg1] == 3) {
+            TextureDesc tex;
+            if (Describe(s.textures[0], tex) && tex.format == 0x0f && tex.width == 128 && tex.height == 128 &&
+                tex.levels == 1) return false;
+        }
         // UP streams take a private vertex copy with every draw.
         if (!s.streams[0].vb || (kernel::R32(s.streams[0].vb) & 0x80000000u)) return false;
         uint32_t generated = 0;
@@ -824,9 +856,26 @@ private:
         return !generated || !(generated & FixedTextureSampleMask(s));
     }
 
+    ParticleIndices ParticleMesh(const uint8_t* indices, uint32_t count) {
+        if (count == 4) {
+            uint16_t v[4];
+            std::memcpy(v, indices, sizeof v);
+            if ((v[0] | v[1] | v[2] | v[3]) < 4) {
+                unsigned key = v[0] | v[1] << 2 | v[2] << 4 | v[3] << 6;
+                return {0, 4, quad_topologies[key].bounds, uint16_t(key + 1)};
+            }
+        }
+        const size_t bytes = count * sizeof(uint16_t);
+        auto& mesh = cur_->particle_indices[count % cur_->particle_indices.size()];
+        if (mesh.count != count || std::memcmp(cur_->bytes.data() + mesh.offset, indices, bytes))
+            mesh = {Put(indices, bytes), count, IndexRange(indices, count)};
+        return mesh;
+    }
+
     void RecordParticleStrip(const State& s, const uint8_t* indices, uint32_t count, PreparedState changes) {
         // Replay restores these four values for each run/instance. Keeping them
         // out of state deltas also handles a one-particle run between two lines.
+        const auto mesh = ParticleMesh(indices, count);
         const BillboardInstance instance{s.transforms[256], s.rs[kRsTextureFactor]};
         State& sent = recorded_[size_t(DrawState::Particles)].value;
         instance.Apply(sent);
@@ -840,8 +889,7 @@ private:
         if (!cur_->cmds.empty() && cur_->cmds.back().op == Op::Billboards) {
             auto& run = cur_->strips.back();
             if (run.count < kBillboardsPerDraw && run.texture == s.textures[0] && run.stream.vb == s.streams[0].vb &&
-                run.stream.stride == s.streams[0].stride && count == run.indices.count &&
-                !std::memcmp(cur_->bytes.data() + run.indices.offset, indices, size_t(count) * 2) &&
+                run.stream.stride == s.streams[0].stride && run.indices.Same(mesh) &&
                 ContinueEffect(s, count, changes, DrawState::Particles, captured_inputs)) {
                 cur_->billboards.push_back(instance);
                 ++run.count;
@@ -860,15 +908,9 @@ private:
         }
         auto& batch = commands.back();
         const auto stream = s.streams[0];
-        const size_t bytes = count * sizeof(uint16_t);
-        // Reuse the immutable indices and their fetch bounds even when a line
-        // or another animation frame came between two uses of the mesh.
-        auto& mesh = cur_->particle_indices[count % cur_->particle_indices.size()];
-        if (mesh.count != count || std::memcmp(cur_->bytes.data() + mesh.offset, indices, bytes))
-            mesh = {Put(indices, bytes), count, IndexRange(indices, count)};
         if (!batch.c || strips.back().count == kBillboardsPerDraw ||
             strips.back().texture != s.textures[0] || strips.back().stream.vb != stream.vb ||
-            strips.back().stream.stride != stream.stride || strips.back().indices.offset != mesh.offset) {
+            strips.back().stream.stride != stream.stride || !strips.back().indices.Same(mesh)) {
             strips.push_back({stream, s.textures[0], uint32_t(cur_->billboards.size()), 0, mesh});
             ++batch.c;
         }
@@ -1496,7 +1538,10 @@ private:
                 for (const auto& strip : std::span(b.strips).subspan(c.a, c.c)) {
                     state.streams[0] = strip.stream;
                     state.textures[0] = strip.texture;
-                    std::span<const uint8_t> indices(b.bytes.data() + strip.indices.offset, strip.indices.count * sizeof(uint16_t));
+                    const uint8_t* index_data = strip.indices.quad
+                        ? reinterpret_cast<const uint8_t*>(quad_topologies[strip.indices.quad - 1].indices.data())
+                        : b.bytes.data() + strip.indices.offset;
+                    std::span<const uint8_t> indices(index_data, strip.indices.count * sizeof(uint16_t));
                     auto particles = std::span(b.billboards).subspan(strip.first, strip.count);
                     if (strip.count == 1) {
                         particles.front().Apply(state);

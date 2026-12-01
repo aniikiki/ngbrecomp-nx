@@ -22,6 +22,9 @@ extern "C" void ngb_switch_frame(void);
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#if defined(NGB_DIRECT3D) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define D3D_FUNCS_TABLE   // (the names and stack sizes: NGB_D3D_TAKE)
 #include "d3d_funcs.h"

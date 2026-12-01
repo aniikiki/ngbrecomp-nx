@@ -240,6 +240,8 @@ static void NativeBillboardContract() {
     tint[gpu::kTssResultArg] = 1;
     gpu::TextureDesc output;
     if (!gpu::Describe(surface, output)) ngb_stop("billboard contract target", surface);
+    int layer_order = 0;
+    bool clipped_spray = false;
     auto check = [&](uint16_t last, unsigned mask, bool can_batch, uint32_t background = 0, bool zero_last = false, bool long_strip = false) {
         if (gpu::FixedTextureSampleMask(s) != mask) ngb_stop("billboard contract sampler mask", mask);
         uint16_t indices[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, last};
@@ -251,10 +253,17 @@ static void NativeBillboardContract() {
             g_backend->Clear(s, 0, nullptr, gpu::kClearTarget | gpu::kClearZ, background, 1, 0);
             for (unsigned i = 0; i < gpu::kBillboardsPerDraw + 7; ++i) {
                 // Same guest address and count, different final triangle and fetch bounds.
-                if (long_strip) indices[std::size(indices) - 1] = (i / 4) % 2 ? 0 : last;
+                if (long_strip || layer_order) indices[std::size(indices) - 1] = (i / 4) % 2 ? 0 : last;
                 s.transforms[256][12] = i % 2 ? .45f : -.45f;
                 s.rs[gpu::kRsTextureFactor] = 0x2008050bu + (i % 3) * 0x04020100u;
+                if (layer_order) {
+                    s.transforms[256][12] = 0;
+                    const bool red = (i % 2 == 0) == (layer_order > 0);
+                    s.rs[gpu::kRsTextureFactor] = red ? 0x90e01420 : 0x902014e0;
+                }
+                if (clipped_spray) s.rs[gpu::kRsTextureFactor] = i % 2 ? 0x807038c0u : 0x80ffffffu;
                 if (zero_last && i == gpu::kBillboardsPerDraw + 6) s.rs[gpu::kRsTextureFactor] &= 0xffffff;
+                if (clipped_spray && i == gpu::kBillboardsPerDraw + 6) s.rs[gpu::kRsTextureFactor] = 0x00ffffff;
                 s.simple[gpu::kMColorWriteEnable / 4] = i < gpu::kBillboardsPerDraw + 2 ? 0x01010101 : 0x00010000;
                 if (i % 2) g_backend->DrawPrepared(s, 6, 0, count, strip, {0, ~0u});
                 else g_backend->Draw(s, 6, 0, count, strip);
@@ -301,6 +310,24 @@ static void NativeBillboardContract() {
     tex[gpu::kTssTexCoordIndex] = 0;
     s.textures[0] = surface;
     check(3, 1, false, 0xa0603018); // each particle reads the previous one's rendered colour
+    // This material can set a screen rectangle from a single world matrix.
+    // Its last invisible strip must not suppress the preceding coloured ones.
+    bytes = NativeTextureHeader(128, 128, 1, 1, 0x0f, 0, false, false, texture + 12, texture + 16);
+    W32(texture + 4, NativeData(bytes));
+    block = R32(texture + 4) | 0x80000000u;
+    std::memset(HostPtr(block, bytes), 0, bytes);
+    for (unsigned i = 0; i < bytes; i += 16) {
+        W32(block + i, 255);
+        W32(block + i + 8, 0xffff);
+    }
+    s.textures[0] = texture;
+    tex[gpu::kTssColorOp] = tex[gpu::kTssAlphaOp] = 4;
+    tex[gpu::kTssColorArg2] = tex[gpu::kTssAlphaArg2] = 1;
+    s.simple[gpu::kMDestBlend / 4] = 0x303;
+    clipped_spray = true;
+    check(3, 1, false, 0xa0573b91);
+    clipped_spray = false;
+    s.simple[gpu::kMDestBlend / 4] = 1;
     // A BC3 strip with visible texels on both sides of a repeat seam. Compare
     // individual draws and mixed-opacity instances with the generic material.
     bytes = NativeTextureHeader(32, 16, 1, 1, 0x0f, 0, false, false, texture + 12, texture + 16);
@@ -323,6 +350,18 @@ static void NativeBillboardContract() {
     tint[gpu::kTssColorArg2] = 1;
     // Swap MODULATE's operands to render the same material on the generic path.
     std::swap(tex[gpu::kTssColorArg1],tex[gpu::kTssColorArg2]);
+    // With source-over blending, swapping two overlapping instances changes
+    // the picture. Compare a single hardware draw against ordered draws.
+    s.simple[gpu::kMDestBlend / 4] = 0x303;
+    check(3, 1, true, 0xa0573b91, true);
+    tint[gpu::kTssColorOp] = 4;
+    layer_order = 1;
+    auto red_first = check(3, 1, true, 0xa0573b91);
+    layer_order = -1;
+    if (check(3, 1, true, 0xa0573b91) == red_first) ngb_stop("source-over layer order had no visible effect", 1);
+    layer_order = 0;
+    tint[gpu::kTssColorOp] = 3;
+    s.simple[gpu::kMDestBlend / 4] = 1;
     auto reference = check(3, 1, true, 0, true);
     std::swap(tex[gpu::kTssColorArg1],tex[gpu::kTssColorArg2]);
     if (check(3, 1, true, 0, true) != reference) ngb_stop("sparse additive repeat seam or instance fade", 1);

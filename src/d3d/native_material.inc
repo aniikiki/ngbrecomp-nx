@@ -131,6 +131,34 @@ template<bool Prepared = false> void Fixed(uint32_t address) {
     FixedParameters<Prepared>(address);
 }
 
+// Colour and alpha are two groups of four consecutive registers. When the
+// source is independent, update them with ARM vector selects. Every unchanged
+// word keeps its own deferred/device value, even after an inline title write.
+template<bool Prepared>
+static void ApplyCombiner(Tables<Prepared>& t, unsigned stage, const uint32_t* wanted, [[maybe_unused]] bool independent) {
+#if defined(__aarch64__)
+    if (Prepared && independent) {
+        auto* cache = &t.Cached(0x9779a8 + stage * 128);
+        auto* deferred = t.ts + stage * 32 + 12;
+        for (unsigned i = 0; i < 8; i += 4) {
+            const auto target = vld1q_u32(wanted + i);
+            const auto same = vceqq_u32(vld1q_u32(cache + i), target);
+            vst1q_u32(cache + i, target);
+            vst1q_u32(deferred + i, vbslq_u32(same, vld1q_u32(deferred + i), target));
+            if (native_mesh_coherent) {
+                auto* state = &g_state.tss[stage][12 + i];
+                vst1q_u32(state, vbslq_u32(same, vld1q_u32(state), target));
+            }
+        }
+        t.dirty |= 0x800;
+        native_mesh_changed |= gpu::PreparedState::TextureStage(stage);
+        return;
+    }
+#endif
+    for (unsigned i = 0; i < 8; ++i)
+        t.Texture(stage, 0x9779a8 + i * 4, 12 + i, wanted[i], 0x800);
+}
+
 template<bool Prepared = false> void Texture(unsigned stage, uint32_t address) {
     uint32_t handle = R32(address + 4), cache = 0x977968 + stage * 4;
     if (R32(cache) != handle) {
@@ -153,8 +181,9 @@ template<bool Prepared = false> void Texture(unsigned stage, uint32_t address) {
         cached[(0x9779e8 - filter_base) / 4] == m[15] && !load_matrix) return;
     Tables<Prepared> t;
     if (combiner_changed) {
-        for (unsigned i = 0; i < 8; ++i)
-            t.Texture(stage, 0x9779a8 + i * 4, 12 + i, m[4 + i], 0x800);
+        // A descriptor inside the title's register banks can alias an earlier
+        // write. That case must read each source word in the original order.
+        ApplyCombiner(t, stage, m + 4, (address & 0x7fffffffu) >= cache_base + 0x520);
     }
     if (filters_changed) {
         for (unsigned i = 0; i < 4; ++i) t.Texture(stage, 0x977984 + i * 4, 3 + i, filters[i], 1u << stage);
@@ -176,10 +205,11 @@ template<bool Prepared = false> void Texture(unsigned stage, uint32_t address) {
     }
 }
 
-// The active material is already in the title's register cache. Test the
-// complete one-stage layout in one visit, including live descriptor edits.
-// Geometry, texture backing, world and instance alpha are still read per draw.
-bool PrepareMesh(uint32_t address, uint32_t return_slot) {
+// Apply an ordinary one-stage surface in one renderer visit. The caller
+// establishes the texture call's real guest frame before a bind can release
+// its previous resource. Texture reads the live sampler after that release.
+template<class BeginStage>
+bool PrepareMesh(uint32_t address, uint32_t return_slot, BeginStage begin_stage) {
     BindVertex(address);
     // Binding can release the previous resource and call back into the title.
     // Only borrow this view once the bind completes.
@@ -204,13 +234,9 @@ bool PrepareMesh(uint32_t address, uint32_t return_slot) {
     // The emulated call stores a return address before reading the texture.
     const uint32_t slot = return_slot & 0x7fffffffu;
     if ((slot & 3) || slot - (address & 0x7fffffffu) < 0xa0 || slot - cache_base < 0x520) return false;
-    const uint32_t* stage = m + 0x60 / 4;
-    auto reg = [&](uint32_t va) -> const uint32_t& { return cache[(va - cache_base) / 4]; };
-    if (reg(0x977968) != stage[1]) return false;
-    const uint32_t filters[] = {2, 2, 1, stage[12]};
-    return !std::memcmp(&reg(0x9779a8), stage + 4, 8 * sizeof(uint32_t)) &&
-        !std::memcmp(&reg(0x977984), filters, sizeof filters) &&
-        reg(0x9779cc) == stage[14] && reg(0x9779e8) == 0;
+    if (!begin_stage(address, return_slot)) return false;
+    Texture<true>(0, address + 0x60);
+    return true;
 }
 
 bool Submit(uint32_t address) {

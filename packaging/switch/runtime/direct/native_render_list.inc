@@ -1,26 +1,16 @@
 void ngb_d3d_prepared_line(uint32_t regs[8]);
 
-/* The original line routine writes these title registers only on a mismatch.
- * Admit the read-only setup only while its entry, blend helper and two loop
- * polls cannot dispatch another guest worker. The normal path handles changes. */
-static int line_state_ready(uint32_t input)
+uint32_t ngb_d3d_line_diffuse(uint32_t previous_ecx);
+void ngb_d3d_line_unlit(void);
+
+/* Depth transitions can emit inline FIFO packets. Let the title take those
+ * transitions and any pending scheduler checkpoint before starting this setup. */
+static int line_can_prepare(uint32_t input)
 {
-    if (ngb_pending_dpcs || ngb_poll_mask - (ngb_guest_polls & ngb_poll_mask) < 4 ||
-        (MEM16(input + 12) == 1 && !MEM16(input + 14))) return 0;
-
-    // FVF, fill, the three identity transforms, depth, bindings, light and fog.
-    if (MEM32(0x9776c8) != 0x42 || MEM32(0x9778fc) != 0x1b02 ||
-        MEM32(0x977bd4) != 0x950140 || MEM32(0x977bd8) != 0x950140 ||
-        MEM32(0x977bdc) != 0x950140 || MEM32(0x9777d0) != 0 ||
-        MEM32(0x97790c) != (MEM32(input + 8) != 0) ||
-        MEM32(0x977968) || MEM32(0x97796c) || MEM32(0x977868) || MEM32(0x977840)) return 0;
-    // Select vertex colour/alpha on stage zero and disable stage one.
-    if (MEM32(0x9779a8) != 2 || MEM32(0x9779b0) != 0 || MEM32(0x9779b8) != 2 ||
-        MEM32(0x9779c0) != 0 || MEM32(0x977a28) != 1 || MEM32(0x977a38) != 1) return 0;
-
-    uint32_t blend = 0x44b788 + 12u * MEM16(input + 18);
-    return MEM32(blend) == MEM32(0x9777bc) && MEM32(blend + 4) == MEM32(0x9777c8) &&
-           MEM32(blend + 8) == MEM32(0x9777cc);
+    return !ngb_pending_dpcs && ngb_poll_mask - (ngb_guest_polls & ngb_poll_mask) >= 4 &&
+        (MEM16(input + 12) != 1 || MEM16(input + 14)) &&
+        MEM32(0x9778fc) == 0x1b02 && MEM32(0x977bd8) == 0x950140 && MEM32(0x977bdc) == 0x950140 &&
+        !MEM32(0x9777d0) && MEM32(0x97790c) == (MEM32(input + 8) != 0);
 }
 
 static void line_draw(uint32_t primitive, uint32_t count, uint32_t vertices, uint32_t ret)
@@ -63,6 +53,13 @@ static void render_prepared_line(void)
     PUSH32(esp, esi);
     PUSH32(esp, edi);
     edx = 0x200;
+    if (ecx != 0x950140) {
+        // The blend helper saves these registers on the guest stack.
+        edi = MEM32(0x3d83c8) + 0xde0 + 64;
+        esi = 0x950140 + 64;
+        ecx = 0;
+        ngb_d3d_model_world(0x950140);
+    }
     ebx = MEM32(esp + 20);
     eax = MEM16(ebx + 18);
     PUSH32(esp, 0x003184B9u);
@@ -71,8 +68,32 @@ static void render_prepared_line(void)
     eax = MEM32(ebx + 8);
     if (!eax) mesh_poll();
     esi = 1;
+    ecx = ngb_d3d_line_diffuse(ecx);
+    for (unsigned stage = 0; stage < 2; ++stage) {
+        uint32_t cache = 0x977968 + 4 * stage;
+        if (MEM32(cache)) {
+            eax = stage;
+            PUSH32(esp, edi);
+            MEM32(cache) = edi;
+            PUSH32(esp, stage ? 0x0031867Fu : 0x00318664u);
+            d3d_hook(D3DF_D3DDevice_SetTexture);
+        }
+    }
+    if (MEM32(0x977a28) != 1 || MEM32(0x977a38) != 1) {
+        ngb_d3d_mesh_disable(1);
+        ecx = MEM32(0x3d83d0);
+    }
     eax = 0x800;
     mesh_poll();
+    ngb_d3d_line_unlit();
+    ecx = MEM32(0x9776c8);
+    eax = 0x42;
+    if (ecx != eax) {
+        PUSH32(esp, eax);
+        MEM32(0x9776c8) = eax;
+        PUSH32(esp, 0x00318728u);
+        d3d_hook(D3DF_D3DDevice_SetVertexShader);
+    }
     xmm0 = XMM_SCALAR(MEMF(ebx + 4));
     ecx = MEM32(0x977944);
     MEMF(esp + 20) = xmm0.f[0];
@@ -201,7 +222,7 @@ static void render_list_walk(int *owns_state)
         int model = target == 0x001CB260u || target == 0x001CB510u;
         int line = target == 0x00318410u;
         if ((model || line) && !g_df && RECOMP_ICALL_IS_CODE(target) &&
-            (model || line_state_ready(ecx))) {
+            (model || line_can_prepare(ecx))) {
             g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE - 1)] = target;
             ++g_icall_trace_idx;
             ++g_icall_count;

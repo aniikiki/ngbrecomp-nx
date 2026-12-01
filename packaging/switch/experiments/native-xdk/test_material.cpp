@@ -8,6 +8,9 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "gpu/state.h"
 #include "gpu/prepared.h"
 
@@ -35,11 +38,11 @@ uint32_t native_mesh_changed;
 using Groups = gpu::PreparedState;
 std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> g_vs;
 std::vector<std::array<uint32_t, 2>> bindings;
-static uint32_t bind_mutation;
+static uint32_t bind_mutation, bind_xor = 1;
 void NativeBind(uint32_t old, uint32_t next) {
     if (old != next) {
         bindings.push_back({old, next});
-        if (bind_mutation) W32(bind_mutation, R32(bind_mutation) ^ 1);
+        if (bind_mutation) W32(bind_mutation, R32(bind_mutation) ^ bind_xor);
         native_mesh_changed |= Groups::HeaderWrite(old) | Groups::HeaderWrite(next);
     }
 }
@@ -146,6 +149,36 @@ void Reference(uint32_t address) {
     }
     if(esp!=0x3000000) std::abort();
 }
+// The title can write each of the three banks separately. A change in one
+// colour/alpha word must preserve the other seven words in every bank.
+static void TestCombiner() {
+    material::Tables<true> tables;
+    for (bool coherent : {false, true}) for (unsigned mask = 1; mask < 256; ++mask) {
+        unsigned stage = mask % 4;
+        auto* cache = &tables.Cached(0x9779a8 + stage * 128);
+        auto* deferred = tables.ts + stage * 32 + 12;
+        auto* state = &g_state.tss[stage][12];
+        uint32_t wanted[8];
+        for (unsigned i = 0; i < 8; ++i) {
+            cache[i] = 10 + i;
+            deferred[i] = 20 + i;
+            state[i] = 30 + i;
+            wanted[i] = (mask & (1u << i)) ? 40 + i : cache[i];
+        }
+        tables.dirty = 4;
+        native_mesh_changed = 0;
+        native_mesh_coherent = coherent;
+        material::ApplyCombiner(tables, stage, wanted, true);
+        for (unsigned i = 0; i < 8; ++i) {
+            bool changed = (mask & (1u << i)) != 0;
+            if (cache[i] != wanted[i] || deferred[i] != (changed ? wanted[i] : 20+i) ||
+                state[i] != (coherent && changed ? wanted[i] : 30+i)) std::abort();
+        }
+        if (tables.dirty != 0x804 || native_mesh_changed != Groups::TextureStage(stage)) std::abort();
+    }
+    native_mesh_coherent = false;
+}
+
 // Compare a warm material with the ordinary prepared path after an inline
 // edit. Both the game and a binding's release callback can edit the same RAM.
 static void TestPreparedMaterial() {
@@ -154,13 +187,13 @@ static void TestPreparedMaterial() {
         0x9777ec, 0x977840, 0x977868, 0x9778f4, 0x97790c, 0x977910, 0x97791c,
         0x977968, 0x977984, 0x977988, 0x97798c, 0x977990, 0x9779a8, 0x9779ac,
         0x9779b0, 0x9779b4, 0x9779b8, 0x9779bc, 0x9779c0, 0x9779c4, 0x9779cc, 0x9779e8};
-    auto texture = [](uint32_t a) {
-        uint32_t t = a + 0x60 + (R32(a + 0x20) ? 0x50 : 0);
-        for (unsigned i = 0; i < R32(a + 8); ++i, t += 0x40) material::Texture<true>(i, t);
+    auto texture = [](uint32_t a, unsigned first = 0) {
+        uint32_t t = a + 0x60 + (R32(a + 0x20) ? 0x50 : 0) + first * 0x40;
+        for (unsigned i = first; i < R32(a + 8); ++i, t += 0x40) material::Texture<true>(i, t);
     };
-    for (unsigned test = 0; test < 64; ++test) {
+    for (unsigned test = 0; test < 68; ++test) {
         for (auto r : ranges) std::memset(HostPtr(r.start, r.size), 0, r.size);
-        g_state = {}; bindings.clear(); native_mesh_coherent = true; bind_mutation = 0;
+        g_state = {}; bindings.clear(); native_mesh_coherent = true; bind_mutation = 0; bind_xor = 1;
         uint32_t a = test == 57 ? base + 0xfa0 : test == 62 ? 0x977400 : base, slot = top;
         W32(kDevicePtr, kNativeDevice); W32(a + 4, vertex); W32(a + 8, 1);
         W32(vertex, 0x142); W32(vertex + 8, base + 0x1c00); W32(vertex + 16, 24);
@@ -169,7 +202,7 @@ static void TestPreparedMaterial() {
         for (unsigned w = 4; w <= 14; ++w) W32(a + 0x60 + 4*w, 0x200 + w);
         W32(0x44b3c0, 1);
         material::Fixed<true>(a); texture(a);
-        material::PrepareMesh(a, slot);
+        material::PrepareMesh(a, slot, [](uint32_t,uint32_t){ return true; });
         if (test >= 1 && test <= 10) W32(a + 4*(test + 7), R32(a + 4*(test + 7)) ^ 1);
         if (test >= 11 && test <= 22) {
             uint32_t field = a + 0x60 + 4*(test - 7);
@@ -193,25 +226,30 @@ static void TestPreparedMaterial() {
         case 61: W32(vertex, 0x144); break;
         case 62: W32(a + 0x38, 1); break;
         case 63: slot = (a + 0x70) | 0x80000000u; break;
+        case 64: W32(a + 0x64, base + 0x1e00); bind_mutation = a + 0x70; break;
+        case 65: W32(a + 0x64, base + 0x1e00); bind_mutation = a + 8; break;
+        case 66: W32(a + 0x64, base + 0x1e00); bind_mutation = a + 8; bind_xor = 3; break;
+        case 67: W32(a + 0x64, base + 0x1e00); break;
         }
         Snapshot before; bindings.clear(); native_mesh_changed = 0;
         material::Fixed<true>(a); texture(a);
         Snapshot expected; auto ordered = bindings; uint32_t changed = native_mesh_changed;
         before.Restore(); native_mesh_changed = 0;
-        bool ready = material::PrepareMesh(a, slot);
-        if (!ready) texture(a);
+        bool ready = material::PrepareMesh(a, slot, [test](uint32_t,uint32_t){ return test != 67; });
+        texture(a, ready ? 1 : 0);
         Snapshot actual;
-        bool must_fall_back = (test >= 51 && test <= 58) || test == 60 || test >= 62;
+        bool must_fall_back = (test >= 53 && test <= 58) || test == 60 || test == 62 || test == 63 || test == 67;
         if (actual.bytes != expected.bytes || std::memcmp(&actual.state, &expected.state, sizeof(gpu::State)) ||
             ordered != bindings || changed != native_mesh_changed ||
-            (must_fall_back && ready) || ((test == 0 || test == 61) && !ready)) {
+            (must_fall_back && ready) || ((test == 0 || test == 61 || (test >= 64 && test <= 66)) && !ready)) {
             std::fprintf(stderr, "prepared material case %u failed, stage ready %d\n", test, ready);
             std::abort();
         }
     }
-    native_mesh_coherent = false; bind_mutation = 0;
+    native_mesh_coherent = false; bind_mutation = 0; bind_xor = 1;
 }
 int main() {
+    TestCombiner();
     TestPreparedMaterial();
     std::mt19937 random(0x30bca0);
     constexpr uint32_t address=0x1200000, vertex=0x1201000;

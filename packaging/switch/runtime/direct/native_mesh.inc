@@ -134,6 +134,20 @@ static void mesh_command_call(uint32_t ret)
     esp += 4;
 }
 
+/* The fixed-material call and the first texture call reuse the same stack
+ * slot. Check after binding the vertex buffer, since its release can run
+ * guest code. A due scheduler poll stays in the ordinary stage loop. */
+int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot)
+{
+    if (mesh_next_entry_can_yield() || MEM32(return_slot + 0x20) != address) return 0;
+    ++ngb_guest_polls;
+    ecx = address;
+    eax = 0;
+    edi = address + 0x60;
+    MEM32(return_slot) = 0x0030BD7Eu;
+    return 1;
+}
+
 static void mesh_body(void)
 {
     ngb_direct_mesh_scope(1);
@@ -171,28 +185,25 @@ static void mesh_body(void)
             }
         }
         PUSH32(esp, 0x0030BD57u);
-        int stage_ready = ngb_d3d_mesh_fixed(esi, esp);
+        int first_stage_done = ngb_d3d_mesh_fixed(esi, esp);
         esp += 4;
         ecx = MEM32(esp + 0x1c);
-        if (stage_ready && ecx == esi && !ngb_pending_dpcs && ((ngb_guest_polls + 1) & ngb_poll_mask)) {
-            // One texture-stage poll, with no scheduled callback. Preserve
-            // the texture call's stack spill and the loop's exit registers.
-            ++ngb_guest_polls;
-            MEM32(esp - 4) = 0x0030BD7Eu;
-            eax = bp = 1; edi = ecx + 0xa0;
+        eax = MEM32(ecx + 8);
+        if (first_stage_done) {
+            bp = 1;
+            edi += 0x40;
         } else {
-            eax = MEM32(ecx + 8);
             edi = eax ? ecx + 0x60 + (MEM32(ecx + 0x20) ? 0x50 : 0) : 0;
-            while (bp < eax) {
-                mesh_poll(); eax = bp;
-                PUSH32(esp, 0x0030BD7Eu);
-                if (ngb_d3d_mesh_texture(eax, edi)) esp += 4;
-                else {
-                    unsigned owner = ngb_d3d_model_suspend(); sub_0030BA30(); ngb_d3d_model_resume(owner);
-                }
-                ecx = MEM32(esp + 0x1c); eax = MEM32(ecx + 8);
-                ++bp; edi += 0x40;
+        }
+        while (bp < eax) {
+            mesh_poll(); eax = bp;
+            PUSH32(esp, 0x0030BD7Eu);
+            if (ngb_d3d_mesh_texture(eax, edi)) esp += 4;
+            else {
+                unsigned owner = ngb_d3d_model_suspend(); sub_0030BA30(); ngb_d3d_model_resume(owner);
             }
+            ecx = MEM32(esp + 0x1c); eax = MEM32(ecx + 8);
+            ++bp; edi += 0x40;
         }
         esi = MEM32(esp + 0x10); edi = 1;
         if (esi == 1) {

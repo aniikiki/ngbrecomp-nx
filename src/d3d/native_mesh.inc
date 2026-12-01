@@ -45,11 +45,14 @@ extern "C" int ngb_d3d_mesh_allowed(uint32_t address) {
     ++native_mesh_attempts;
     return ngb_native_mesh_enabled && NativeMeshEnabled() && R32(address + 8) <= 4;
 }
+extern "C" int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot);
 extern "C" int ngb_d3d_mesh_fixed(uint32_t address, uint32_t return_slot) {
     NativeFlush(); NativeDiagScope diag(ND_STATE);
     ++material_batches;
-    return material::PrepareMesh(address, return_slot) && !native_flushing &&
-        (!native_push || R32(kNativeDevice) == native_read);
+    return material::PrepareMesh(address, return_slot, [](uint32_t mesh, uint32_t slot) {
+        return !native_flushing && (!native_push || R32(kNativeDevice) == native_read) &&
+            ngb_direct_begin_texture_stage(mesh, slot);
+    });
 }
 extern "C" int ngb_d3d_mesh_texture(unsigned stage, uint32_t address) {
     if (stage >= 4) return 0;
@@ -69,6 +72,22 @@ extern "C" void ngb_d3d_mesh_disable(unsigned stage) {
     material::Tables<true> t;
     t.Texture(stage, 0x9779a8, 12, 1, 0x800);
     t.Texture(stage, 0x9779b8, 16, 1, 0x800);
+}
+// A line consumes vertex colour and alpha. Update the same title registers
+// and deferred device state as a material, including transitions from sprites.
+extern "C" uint32_t ngb_d3d_line_diffuse(uint32_t previous_ecx) {
+    const auto* ops = static_cast<const uint32_t*>(ReadPtr(0x9779a8, 8 * sizeof(uint32_t)));
+    if (ops[0] == 2 && !ops[2] && ops[4] == 2 && !ops[6]) return previous_ecx;
+    material::Tables<true> t;
+    const uint32_t diffuse[] = {2, ops[1], 0, ops[3], 2, ops[5], 0, ops[7]};
+    material::ApplyCombiner(t, 0, diffuse, true);
+    return t.dirty;
+}
+extern "C" void ngb_d3d_line_unlit() {
+    if (!R32(0x977868) && !R32(0x977840)) return;
+    material::Tables<true> t;
+    t.Deferred(0x977868, 102, 0, 0x1200);
+    t.Deferred(0x977840, 92, 0, 0x2000);
 }
 extern "C" void ngb_d3d_mesh_unbind(unsigned stage) {
     uint32_t cache = 0x977968 + stage * 4;

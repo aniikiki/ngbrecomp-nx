@@ -45,7 +45,8 @@ int ngb_d3d_mesh_allowed(uint32_t a) { return MEM32(a+8)<=4; }
 uint32_t ngb_native_mesh_enabled=1;
 int ngb_direct_material_fixed() { material::Fixed(esi); esp+=4;return 1; }
 int ngb_direct_material_texture() { material::Texture(eax,edi);esp+=4;return 1; }
-int ngb_d3d_mesh_fixed(uint32_t a,uint32_t slot) { return material::PrepareMesh(a,slot); }
+int ngb_direct_begin_texture_stage(uint32_t, uint32_t);
+int ngb_d3d_mesh_fixed(uint32_t a,uint32_t slot) { return material::PrepareMesh(a,slot,ngb_direct_begin_texture_stage); }
 int ngb_d3d_mesh_texture(unsigned s,uint32_t a) { if(s>=4)return 0;material::Texture<true>(s,a);return 1; }
 void sub_0036FDB8() { eax=uint32_t(int32_t(std::trunc(g_fp_stack[g_fp_top])));g_fp_top=(g_fp_top+1)&7;esp+=4; }
 
@@ -108,6 +109,7 @@ void sub_0030C240();
 
 // Exercise the same state setters as the player, including its warm material path.
 #include "mesh_setters.inc"
+#include "line_setters.inc"
 void ngb_d3d_mesh_draw(uint32_t a) {
     if(!MEM32(a+0x1c)) return;
     uint32_t kind=MEM32(a+0x10),data=MEM32(a+0x14);
@@ -142,7 +144,7 @@ static void test_texture_stage_poll() {
         W32(kDevicePtr, kNativeDevice); W32(mat + 4, vertex); W32(mat + 8, 1);
         W32(mat + 0x64, 0x1201800); W32(0xc0ebb0, 1); MEMF(0x4148c8) = 1;
         material::Fixed<true>(mat); material::Texture<true>(0, mat + 0x60);
-        if (!material::PrepareMesh(mat, top - 64)) std::abort();
+        if (!material::PrepareMesh(mat, top - 64, [](uint32_t,uint32_t){ return true; })) std::abort();
         esp = top; PUSH32(esp, 0x3f800000); PUSH32(esp, commands); PUSH32(esp, mat); PUSH32(esp, 0);
         ngb_poll_mask = 7; ngb_guest_polls = mode == 1 ? 7 : 0; ngb_pending_dpcs = mode == 2;
         observe_poll = [](uint64_t) { W32(mat + 0x64, 0x1201a00); };

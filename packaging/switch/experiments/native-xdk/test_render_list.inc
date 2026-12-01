@@ -68,8 +68,10 @@ static void ordered_icall(uint32_t t, uint32_t before, uint32_t) {
 #include "reference_render_list.inc"
 #undef ngb_guest_block_poll
 static int ordered_hook(int fn) {
-    if (fn != D3DF_D3DDevice_SetRenderState_LineWidth) std::abort();
-    sub_003C56A0();
+    if (fn == D3DF_D3DDevice_SetRenderState_LineWidth) sub_003C56A0();
+    else if (fn == D3DF_D3DDevice_SetTexture) sub_003C79A0();
+    else if (fn == D3DF_D3DDevice_SetVertexShader) sub_003C9030();
+    else std::abort();
     return 1;
 }
 #define d3d_hook ordered_hook
@@ -79,7 +81,7 @@ static int ordered_hook(int fn) {
 #define RECOMP_ENTRY(va) ((void)0)
 
 static void test_render_list() {
-    for (unsigned test=0; test<256; ++test) {
+    for (unsigned test=0; test<512; ++test) {
         std::vector<uint32_t> expected;
         for (bool native : {false,true}) {
             for (auto r:ranges) std::memset(HostPtr(r.start,r.size),0,r.size);
@@ -115,15 +117,33 @@ static void test_render_list() {
             MEM32(mode+4)=MEM32(0x9777c8)=0x302;
             MEM32(mode+8)=MEM32(0x9777cc)=1;
             if (test&16) MEM32(0x9779a8)=3; // First line has ordinary state changes.
+            if (test & 256) {
+                // A textured model immediately before a line. Vary each
+                // binding, world, sampler, blend and lighting independently.
+                if (test & 1) MEM32(0x977bd4) = args;
+                if (test & 2) MEM32(0x9776c8) = 0x142;
+                if (test & 4) MEM32(kNativeDevice+0xf88) = MEM32(0x977968) = args;
+                if (test & 8) MEM32(kNativeDevice+0xf8c) = MEM32(0x97796c) = args+64;
+                if (test & 16) MEM32(0x977a28) = MEM32(0x977a38) = 4;
+                if (test & 32) MEM32(0x977868) = MEM32(0x977840) = 1;
+                if (test & 64) MEM32(0x9777c8) = 1;
+                if (test & 128) MEM32(0x9779b0) = MEM32(0x9779c0) = 2;
+            }
             ngb_pending_dpcs=0; ngb_poll_mask=63; ngb_guest_polls=test%64;
             g_df=0; model_depth=0; g_icall_count=g_icall_trace_idx=0;
             std::fill(std::begin(g_icall_trace),std::end(g_icall_trace),0);
             eax=ecx=edx=0; ebx=11; esi=22; edi=33; g_ebp=44; g_seh_ebp=55;
             xmm0={{6,7,8,9}}; esp=top; MEM32(esp+4)=tree;
-            ordered_trace.clear();
+            ordered_trace.clear(); bindings.clear();
             if (native) { if (!ngb_direct_render_list()) std::abort(); }
             else sub_00308D50();
-            capture_ordered(0); for (unsigned i=0;i<96;++i) ordered_trace.push_back(MEM32(top-380+i*4));
+            capture_ordered(0);
+            for (auto binding : bindings) ordered_trace.insert(ordered_trace.end(), binding.begin(), binding.end());
+            for (auto range : ranges) {
+                const auto* words = static_cast<const uint32_t*>(HostPtr(range.start, range.size));
+                ordered_trace.insert(ordered_trace.end(), words, words + range.size/4);
+            }
+            for (unsigned i=0;i<96;++i) ordered_trace.push_back(MEM32(top-380+i*4));
             ordered_trace.insert(ordered_trace.end(),std::begin(g_icall_trace),std::end(g_icall_trace));
             ordered_trace.push_back(g_icall_count);
             if (model_depth || (!(test&8) && esp!=top+4)) { std::fprintf(stderr,"bad tree return %u %d %x %d\n",test,native,esp,model_depth); std::abort(); }
@@ -136,7 +156,7 @@ static void test_render_list() {
         }
     }
     if (line_hits<100) std::abort();
-    std::printf("PASS: 256 mutable render lists and %u prepared line calls, including stack, order and draw inputs\n",line_hits);
+    std::printf("PASS: 512 mutable render lists and %u prepared line calls, including stack, order and draw inputs\n",line_hits);
 }
 
 
