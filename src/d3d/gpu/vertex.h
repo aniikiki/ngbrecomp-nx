@@ -57,6 +57,9 @@ struct Assembled {
 
 // the FVF bits translated to the register layout the XDK's declarations use
 void FvfInputs(uint32_t fvf, VertexShader& out);
+#ifdef NGB_DIRECT3D
+void PrepareVertexFormat(uint32_t fvf);
+#endif
 
 // false when there is nothing to draw
 // indices: the title's 16 bit indices, null for an unindexed draw

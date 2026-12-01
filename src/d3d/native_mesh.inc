@@ -2,6 +2,61 @@
 // NativeMaterialEnabled. Unmodified game callbacks invalidate the owned state.
 extern "C" { uint32_t ngb_native_mesh_enabled = 1; }
 
+// Loading can encounter optional buffers which the game will never draw.
+// Inspect only consecutive ordinary pages. This must not commit memory,
+// touch an MMIO register, or invoke the guest's access-fault handler.
+static const uint8_t* MeshLoadSpan(uint32_t address, unsigned bytes) {
+    if (!address || !bytes || uint64_t(address) + bytes > (uint64_t(1) << 32)) return nullptr;
+    unsigned covered = std::min(bytes, 4096u - (address & 4095));
+    auto* first = static_cast<const uint8_t*>(kernel::ReadPage(address, covered));
+    if (!first) return nullptr;
+    while (covered < bytes) {
+        unsigned n = std::min(bytes - covered, 4096u);
+        auto* page = kernel::ReadPage(address + covered, n);
+        if (reinterpret_cast<uintptr_t>(page) != reinterpret_cast<uintptr_t>(first) + covered) return nullptr;
+        covered += n;
+    }
+    return first;
+}
+
+// Tiny strips already use the renderer's quad/strip batching. Keep the
+// longer model indices resident, bounded to 8 MiB across all mesh slots.
+static bool ResidentIndexCount(uint32_t count) { return count >= 64 && count <= 2048; }
+
+extern "C" void ngb_d3d_mesh_archive_released(uint32_t archive) { mesh_assets::ReleaseArchive(archive); }
+
+extern "C" void ngb_d3d_mesh_loaded(uint32_t address, uint32_t iterator) {
+    if ((address & 3) || (address & 0x7fffffffu) < material::cache_base + 0x520 ||
+        !iterator || iterator > UINT32_MAX - 4) return;
+    const auto* m = reinterpret_cast<const uint32_t*>(MeshLoadSpan(address, 0x60));
+    const auto* owner = MeshLoadSpan(iterator + 4, 4);
+    if (!m || !owner || m[2] > 4) return;
+    uint32_t archive;
+    std::memcpy(&archive, owner, 4);
+    if (!archive) return;
+    auto& mesh = mesh_assets::Register(address, archive, m + 8);
+    const uint8_t* vertex = MeshLoadSpan(m[1], 28);
+    if (!vertex) return;
+    uint32_t shader;
+    std::memcpy(&shader, vertex, 4);
+    gpu::PrepareVertexFormat(shader);
+
+    const uint32_t count = m[6] / 2;
+    if (!ResidentIndexCount(count) || (m[4] != 1 && m[4] != 2)) return;
+    uint32_t header = m[5], offset = 12;
+    if (m[4] == 2) {
+        std::memcpy(&header, vertex + 24, 4);
+        offset = m[5];
+    }
+    if (!header || header > UINT32_MAX - 4) return;
+    const uint8_t* resource = MeshLoadSpan(header + 4, 4);
+    if (!resource) return;
+    uint32_t base;
+    std::memcpy(&base, resource, 4);
+    if (base > UINT32_MAX - offset) return;
+    if (const uint8_t* data = MeshLoadSpan(base + offset, count * 2)) mesh.ResolveIndices(data, count);
+}
+
 static bool NativeMeshEnabled() {
     if (!NativeMaterialEnabled()) return false;
     static const unsigned mode = [] {
@@ -146,7 +201,16 @@ extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
         uint32_t count = geometry[2] / 2;
         uint32_t indices = kind == 1 ? R32(data + 4) + 12 :
             R32(R32(R32(address + 4) + 0x18) + 4) + data;
-        if (indices) Draw(6, 0, count, static_cast<const uint8_t*>(ReadPtr(indices, size_t(count) * 2)), true, effect);
+        if (!indices) return;
+        const auto* live = static_cast<const uint8_t*>(ReadPtr(indices, size_t(count) * 2));
+        if (ResidentIndexCount(count)) {
+            if (auto* mesh = mesh_assets::Find(address)) {
+                auto snapshot = mesh->ResolveIndices(live, count);
+                Draw(6, 0, count, snapshot->data(), true, effect, snapshot);
+                return;
+            }
+        }
+        Draw(6, 0, count, live, true, effect);
     }
 }
 extern "C" void ngb_d3d_mesh_stats(uint64_t out[8]) {

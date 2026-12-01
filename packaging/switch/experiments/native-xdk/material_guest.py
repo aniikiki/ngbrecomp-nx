@@ -7,6 +7,33 @@ import subprocess
 import sys
 
 
+def mesh_asset_hooks(source):
+    """Observe the XPR loader after relocation and its matching release."""
+    def replace(text, function, anchor, code):
+        start = text.index('ngb_reg_sub_' + function + ':\n')
+        end = text.index('\t.size\tngb_reg_sub_' + function + ',', start)
+        body = text[start:end]
+        assert body.count(anchor) == 1, (function, anchor)
+        return text[:start] + body.replace(anchor, code) + text[end:]
+
+    # At 0030B68E ESI still holds the finished material and EDI the XPR
+    # iterator. The following MOV advances ESI to the next material. The
+    # retained integer-only loader uses x0..x4 and the indirect-call scratch
+    # x16. Preserve all of them. Its following CMP sets fresh flags.
+    loader = source.split('ngb_reg_sub_0030B2E0:\n', 1)[1].split('\t.size\tngb_reg_sub_0030B2E0,', 1)[0]
+    assert not re.search(r'\b(?:[xw](?:[5-9]|1[0-57-8])|[bhsdqv]\d+)\b', loader), 'loader register allocation changed'
+    advance = '\tmov\tw24, w0\n\tadd\tw0, w22, 32\n\tlsr\tw1, w0, 12\n'
+    loaded = ('\tstp x0,x1,[sp,-48]!\n\tstp x2,x3,[sp,16]\n\tstp x4,x16,[sp,32]\n'
+               '\tmov w0,w24\n\tmov w1,w25\n\tbl ngb_d3d_mesh_loaded\n'
+               '\tldp x4,x16,[sp,32]\n\tldp x2,x3,[sp,16]\n\tldp x0,x1,[sp],48\n')
+    source = replace(source, '0030B2E0', advance, loaded + advance)
+    # EDI is the archive base on entry to 0030B770. The checkpoint is an
+    # ordinary call, and has already saved the guest function's return link.
+    anchor = '\tbl ngb_reg_checkpoint\n\tadrp\tx1, ngb_guest_polls\n'
+    return replace(source, '0030B770', anchor,
+                   anchor.replace('\tadrp', '\tmov w0,w25\n\tbl ngb_d3d_mesh_archive_released\n\tadrp'))
+
+
 def build(root, out):
     opening = root / 'packaging/switch/experiments/opening'
     path = opening / 'partition-pgo.py'
@@ -122,7 +149,7 @@ def build(root, out):
         restored = restored.replace('ngb_reg_sub_' + address + '_reference', 'ngb_reg_sub_' + address)
     assert restored == original_source, 'native entries changed retained PGO bodies'
     assembly = out / (name + '.material.s')
-    assembly.write_text(source + ''.join(bridges))
+    assembly.write_text(mesh_asset_hooks(source) + ''.join(bridges))
     subprocess.run(['/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc', '-c', assembly,
                     '-o', out / (name + '.o')], check=True)
     (out / 'material-guest.json').write_text(json.dumps({
@@ -130,4 +157,5 @@ def build(root, out):
         'candidate_sha256': digest(out / (name + '.o')),
         'redirected_calls': [address for address, _, _, _ in redirects],
         'replaced_entries': [address for address, _ in entries],
+        'model_resource_hooks': ['0030B68E', '0030B770'],
         'all_other_assembly_unchanged': True}, indent=2) + '\n')

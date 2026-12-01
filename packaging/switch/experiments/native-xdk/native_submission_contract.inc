@@ -81,6 +81,25 @@ static std::array<uint32_t,3> NativeSubmissionContract() {
         g_backend->Sync(d.data,gpu::TotalSize(d));
         require(R32(d.data+d.pitch+5*4)==colours[pass],0x201+pass);
     }
+    // Submit two versions of the same index buffer before the render thread
+    // consumes them. Both colours must survive reuse and release by the loader.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        mesh_assets::Mesh mesh;
+        std::array<uint16_t, 66> indices;
+        g_backend->Clear(s,0,nullptr,gpu::kClearTarget,0xff000000,1,0);
+        for (unsigned side = 0; side < 2; ++side) {
+            constexpr uint16_t quad[] = {0,1,2,0,2,3};
+            for (unsigned i = 0; i < indices.size(); ++i) indices[i] = 4 * (side ^ pass) + quad[i % 6];
+            const auto& version = mesh.ResolveIndices(reinterpret_cast<const uint8_t*>(indices.data()), indices.size());
+            for (unsigned repeat = 0; repeat < 2; ++repeat)
+                g_backend->DrawSnapshot(s, 5, 0, version, {}, gpu::CombatEffect::None);
+        }
+        mesh.indices.reset();
+        indices.fill(0);
+        gpu::TextureDesc d; require(gpu::Describe(surface,d),0x204);
+        g_backend->Sync(d.data,gpu::TotalSize(d));
+        require(R32(d.data+d.pitch+4)==colours[0] && R32(d.data+d.pitch+5*4)==colours[1],0x205+pass);
+    }
     // Exercise both an overwritten UP scratch buffer and a normal vertex
     // buffer with an intentional gap before the ninth segment.
     uint32_t buffer = NativeData(50 * sizeof(Vertex)), segment_data = scratch + 512;

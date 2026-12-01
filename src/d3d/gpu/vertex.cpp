@@ -1,6 +1,7 @@
 #include "gpu/vertex.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #if defined(NGB_DIRECT3D) && defined(__aarch64__)
 #include <arm_neon.h>
@@ -280,13 +281,9 @@ void GatherVertices(const State& s, const DrawRange& d, const uint8_t* data, uin
     }
 }
 
-// returns the buffer slot the stream got
-int AddRawBuffer(const State& s, const VertexShader& layout, const VertexShader::Input& in, const DrawRange& d,
-                 bool dense, Assembled& out) {
-    using namespace kernel;
-    const auto& st = s.streams[size_t(in.stream)];
-    uint32_t stride = StrideOf(s, layout, in);
-    const uint8_t* data = static_cast<const uint8_t*>(ResourceHost(st.vb));
+// Returns the buffer slot the stream got.
+int AddRawStream(const State& s, uint32_t vb, uint32_t stride, const DrawRange& d, bool dense, Assembled& out) {
+    const uint8_t* data = ResourceHost(vb);
     int slot = int(out.buffer_count);
     if (dense) {
         out.buffers[out.buffer_count++] = {data + size_t(d.first_vertex) * stride, d.span * stride, stride};
@@ -339,26 +336,76 @@ bool UseIndexList(Assembled& out) {
 constexpr uint64_t kDenseSpanPerVertex = 4;
 constexpr uint64_t kDenseSpanSlack = 1024;
 
-bool AssembleRaw(const State& s, const Inputs& inputs, const DrawRange& d, Assembled& out) {
-    bool dense = uint64_t(d.span) <= uint64_t(d.count) * kDenseSpanPerVertex + kDenseSpanSlack;
-    int slot[16];
-    std::fill(std::begin(slot), std::end(slot), -1);
-    for (int k = 0; k < inputs.nregs; k++) {
-        int reg = inputs.regs[k];
-        const auto& in = inputs.layout.inputs[size_t(reg)];
-        if (slot[in.stream] < 0) {
-            slot[in.stream] = AddRawBuffer(s, inputs.layout, in, d, dense, out);
-        }
-        HostElement he = HostFormat(in.type);
-        out.elements[size_t(reg)] = {he.format, uint8_t(slot[in.stream]), uint16_t(in.offset)};
-        out.decode |= uint64_t(he.decode) << (reg * 4);
-    }
+bool FinishRaw(const State& s, const DrawRange& d, bool dense, Assembled& out) {
     out.vertex_count = dense ? d.span : d.count;
     if (NativePrimitive(d.prim)) return DrawNative(d, dense, out);
     auto local = [&](uint32_t i) { return dense ? DrawVertex(s, d, i) - d.first_vertex : i; };
     ListIndices(d.prim, d.count, local, out.indices, out.topology);
     return UseIndexList(out);
 }
+
+bool AssembleRaw(const State& s, const Inputs& inputs, const DrawRange& d, bool dense, Assembled& out) {
+    int slot[16];
+    std::fill(std::begin(slot), std::end(slot), -1);
+    for (int k = 0; k < inputs.nregs; k++) {
+        int reg = inputs.regs[k];
+        const auto& in = inputs.layout.inputs[size_t(reg)];
+        if (slot[in.stream] < 0) {
+            slot[in.stream] = AddRawStream(s, s.streams[in.stream].vb, StrideOf(s, inputs.layout, in), d, dense, out);
+        }
+        HostElement he = HostFormat(in.type);
+        out.elements[size_t(reg)] = {he.format, uint8_t(slot[in.stream]), uint16_t(in.offset)};
+        out.decode |= uint64_t(he.decode) << (reg * 4);
+    }
+    return FinishRaw(s, d, dense, out);
+}
+
+#ifdef NGB_DIRECT3D
+// An FVF describes a single stream by value. Publish the GPU attribute
+// formats once. Neither the vertex buffer nor its current stride is retained.
+struct NativeVertexFormat {
+    std::array<VertexElement, 16> elements{};
+    uint16_t regs = 0;
+    uint32_t stride = 0;
+    uint64_t decode = 0;
+
+    NativeVertexFormat() = default;
+    explicit NativeVertexFormat(uint32_t fvf) {
+        VertexShader layout;
+        FvfInputs(fvf, layout);
+        for (unsigned r = 0; r < layout.inputs.size(); ++r) {
+            const auto& in = layout.inputs[r];
+            if (in.stream < 0 || !in.type || in.type == kTypeNone) continue;
+            const auto host = HostFormat(in.type);
+            if (in.stream != 0 || !host.format || in.offset >= kElementOffsetEnd ||
+                in.offset % std::min<unsigned>(host.bytes, 4)) return;
+            elements[r] = {host.format, 0, uint16_t(in.offset)};
+            regs |= uint16_t(1u << r);
+            decode |= uint64_t(host.decode) << (4 * r);
+        }
+        stride = layout.stream_stride[0];
+    }
+};
+
+const NativeVertexFormat* VertexFormat(uint32_t fvf) {
+    // Empty and publishing tags are odd, while FVF handles are always even.
+    // Slots never move or change after publication. The render thread can use
+    // a layout while the game loads the next archive without holding a lock.
+    struct Slot { std::atomic<uint32_t> tag{1}; NativeVertexFormat format; };
+    static Slot slots[64][2];
+    auto& ways = slots[(fvf * 0x9e3779b1u) >> 26];
+    for (auto& slot : ways) {
+        uint32_t key = slot.tag.load(std::memory_order_acquire);
+        if (key != fvf) {
+            if (key != 1 || !slot.tag.compare_exchange_strong(key, 3, std::memory_order_relaxed)) continue;
+            slot.format = NativeVertexFormat(fvf);
+            slot.tag.store(fvf, std::memory_order_release);
+        }
+        return slot.format.stride ? &slot.format : nullptr;
+    }
+    return nullptr;
+}
+#endif
 
 // a vertex range at most this far over the draw's count is converted whole, in range order
 constexpr uint64_t kRangedSpanPerVertex = 2;
@@ -394,6 +441,12 @@ bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d,
 }
 
 }  // namespace
+
+#ifdef NGB_DIRECT3D
+void PrepareVertexFormat(uint32_t fvf) {
+    if (kRawVertices && !(fvf & 1)) VertexFormat(fvf);
+}
+#endif
 
 void FvfInputs(uint32_t fvf, VertexShader& vs) {
     vs.inputs.fill({});
@@ -456,11 +509,8 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
               const IndexBounds* known_bounds) {
     ResetAssembled(out);
     if (!count || prim < 1 || prim > 10) return false;
-
-    VertexShader fvf_layout;
-    const VertexShader* layout = PickLayout(s, fvf_layout);
     out.pretransformed = Pretransformed(s);
-    if (!layout) return false;
+    if ((s.vs_handle & 1) && !s.vs) return false;
 
     // the vertex range the draw reads
     IndexBounds bounds = {0, count - 1};
@@ -474,6 +524,25 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
     d.first_vertex = ip ? bounds.first + s.base_vertex : start;
     d.span = bounds.last - bounds.first + 1;
 
+    const bool dense = uint64_t(d.span) <= uint64_t(d.count) * kDenseSpanPerVertex + kDenseSpanSlack;
+#ifdef NGB_DIRECT3D
+    if (kRawVertices && !(s.vs_handle & 1) && s.streams[0].vb) {
+        if (const auto* format = VertexFormat(s.vs_handle)) {
+            const auto& stream = s.streams[0];
+            const uint32_t stride = stream.stride ? stream.stride : format->stride;
+            if (!(stride % kStrideAlign)) {
+                out.regs = format->regs;
+                out.elements = format->elements;
+                out.decode = format->decode;
+                AddRawStream(s, stream.vb, stride, d, dense, out);
+                return FinishRaw(s, d, dense, out);
+            }
+        }
+    }
+#endif
+    VertexShader fvf_layout;
+    const VertexShader* layout = PickLayout(s, fvf_layout);
+    if (!layout) return false;
     int regs[16];
     int nregs = CollectRegs(s, *layout, regs, out);
     if (!nregs) return false;
@@ -481,7 +550,7 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
 
     // the guest's own vertices when the input assembler can read every element of them
     bool raw = kRawVertices && RawReadable(s, inputs);
-    if (raw) return AssembleRaw(s, inputs, d, out);
+    if (raw) return AssembleRaw(s, inputs, d, dense, out);
     return AssembleConverted(s, inputs, d, out);
 }
 

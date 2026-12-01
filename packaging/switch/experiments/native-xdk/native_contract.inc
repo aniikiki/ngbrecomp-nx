@@ -6,6 +6,44 @@ extern "C" unsigned ngb_native_test_callback_hits;
 #include "native_submission_contract.inc"
 #include "native_shader_contract.inc"
 
+extern "C" void ngb_d3d_mesh_loaded(uint32_t address, uint32_t iterator);
+extern "C" void ngb_d3d_mesh_archive_released(uint32_t archive);
+static void NativeMeshAssetContract() {
+    const uint32_t block = NativePool(12288), owner = block + 16, vertex = block + 80, header = block + 120;
+    const uint32_t boundary = (block + 8192) & ~4095u;
+    const uint32_t data = boundary - 46, a = boundary + 256;
+    auto require = [](bool ok, unsigned detail) { if (!ok) ngb_stop("loaded mesh contract failed", detail); };
+    W32(owner + 4, block);
+    W32(vertex, 0x142); W32(vertex + 24, header);
+    W32(a + 4, vertex); W32(a + 8, 1); W32(a + 16, 2); W32(a + 20, 8); W32(a + 24, 128);
+    W32(a + 56, 0x302); W32(header + 4, data - 8);
+    std::array<uint16_t, 64> words{};
+    for (unsigned i = 0; i < words.size(); ++i) words[i] = uint16_t(i);
+    std::memcpy(HostPtr(data, sizeof words), words.data(), sizeof words);
+    ngb_d3d_mesh_loaded(a, owner);
+    auto* mesh = mesh_assets::Find(a);
+    require(mesh && mesh->indices && mesh->fixed.blend[1] == 0x302, 1);
+    auto previous = mesh->indices;
+    auto live = static_cast<const uint8_t*>(ReadPtr(data, sizeof words));
+    require(mesh->ResolveIndices(live, 64) == previous && previous->bounds.last == 63, 2);
+    W32(data + 124, 91u << 16 | 62u);
+    auto edited = mesh->ResolveIndices(live, 64);
+    require(edited != previous && edited->bounds.last == 91 && previous->indices.back() == 63, 3);
+    ngb_d3d_mesh_archive_released(block + 4);
+    require(mesh_assets::Find(a) == mesh, 4);
+    ngb_d3d_mesh_archive_released(block);
+    require(!mesh_assets::Find(a) && edited->indices.back() == 91, 5);
+    W32(a + 16, 1); W32(a + 20, header); W32(header + 4, data - 12); W32(a + 56, 1);
+    ngb_d3d_mesh_loaded(a, owner);
+    mesh = mesh_assets::Find(a);
+    require(mesh && mesh->indices && mesh->indices != edited && mesh->fixed.blend[1] == 1, 6);
+    W32(a + 20, 0xff000000); // an optional unavailable resource must not fault during load
+    ngb_d3d_mesh_loaded(a, owner);
+    require(mesh_assets::Find(a) && !mesh_assets::Find(a)->indices, 7);
+    ngb_d3d_mesh_archive_released(block);
+    ngb_graphics_pool_free(block);
+}
+
 static void NativeDrawStateContract() {
     auto saved = g_state;
     uint32_t pending = native_mesh_changed;
@@ -55,6 +93,7 @@ static void NativeDrawStateContract() {
 }
 
 extern "C" void ngb_d3d_native_test(void) {
+    NativeMeshAssetContract();
     auto require = [](bool okay, uint32_t detail) {
         if (!okay) ngb_stop("native graphics contract failed", detail);
     };

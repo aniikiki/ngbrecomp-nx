@@ -161,7 +161,7 @@ elif sys.argv[1] == 'host':
         return str(obj)
     driver = (experiment / 'replay.c').read_text()
     if diagnostics:
-        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.81,'))
+        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.82,'))
     runtime_source = (runtime / 'runtime.c').read_text().replace('RECOMP_TLS RecompRegs g_regs;', 'RecompRegs g_regs;')
     runtime_source = runtime_source.replace('        ngb_menu_draw(cursor);', '        extern void replay_unlock(uint32_t); replay_unlock(g_ebx);\n        ngb_menu_draw(cursor);')
     (sources / 'native-runtime.inc').write_text(runtime_source)
@@ -179,7 +179,7 @@ elif sys.argv[1] == 'host':
         ('contiguous.c', (full / 'contiguous.c').read_text(), ()),
         ('direct/hooks.c', None, ('-DNGB_NATIVE_XDK', '-include', str(runtime / 'switch_guest_regs.h'))),
         ('hle.cpp', None, test_flags),
-        ('threaded.cpp', None, ()), ('gpu/shaders.cpp', None, ()),
+        ('threaded.cpp', None, ()), ('gpu/shaders.cpp', None, ()), ('gpu/vertex.cpp', None, ()),
         ('direct/platform.cpp', None, ()),
         ('scene/bridge.c', None, ()), ('vk/backend.cpp', None, ('-DNGB_RIGID_CLIP',)),
     ]:
@@ -215,6 +215,7 @@ elif sys.argv[1] == 'host':
     inputs += [root / 'src/d3d' / n for n in ('native_diag.h','native_diag.inc','native_pacing.h','native_cpu_phases.h')]
     inputs += [root / 'src/d3d/vk/cache_writer.h']
     inputs += [root / 'src/d3d' / n for n in ('native_mesh.inc','native_simple.inc','compat/kernel/kernel.h','gpu/prepared.h','gpu/backend.h')]
+    inputs += [root / 'src/d3d' / n for n in ('native_mesh_assets.inc','gpu/vertex.h','gpu/vertex.cpp')]
     inputs += [runtime / 'direct' / n for n in ('native_mesh.inc','native_model.inc','native_render_list.inc','native_order_insert.inc','disc_archives.S','menu_profile.S','button_prompts.S')]
     inputs += [runtime / 'button_prompts.c']
     inputs += [runtime / 'particle_prepare.h', runtime / 'matrix.h', runtime / 'direct/particle_profile.S', runtime / 'direct/particle_packets.S', experiment / 'particle_guest.py']

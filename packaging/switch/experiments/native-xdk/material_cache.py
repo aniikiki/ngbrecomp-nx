@@ -124,6 +124,15 @@ def compatibility():
         epoch_sources[header] = 'c0dcde43ba650b496c786c8fc62e7827ed7cbc70d3241e9c80a3a12385c5f771'
     if epoch_sources[backend] == 'd125a6cd45cfc84f64b900bc0c7a8258922722e9c2812e912efac780085772c2':
         epoch_sources[backend] = 'd6d10274541fe37750d0610f9c0fe6dff39b4a32ffcf2ae34af64afedf3280db'
+    # 0.57.82 prepares the same FVF attributes at model load. Attribute
+    # formats, decode bits, shader generation and serialized pipe keys match.
+    vertex, vertex_header = 'src/d3d/gpu/vertex.cpp', 'src/d3d/gpu/vertex.h'
+    if (sources[vertex], sources[vertex_header]) == (
+        'ed02f982d11cceb82ed5e7822ec4a26b753674945a0e1d62839f5a2559fb0c38',
+        'e2623885c71e9db879f58beb21e933a00ff77d34f1c438975784eac186df4a0e',
+    ):
+        epoch_sources[vertex] = 'c9214c67bb34a323594ab5533b94b5a8eb29f2f964fcb82da5a52d411d0a1e48'
+        epoch_sources[vertex_header] = '043b915ce28fd2b72551d49e78df927ab76bd9a368f1e47988584855e7959a5b'
     # The version also covers the compiler options in spirv.cpp and raw PipeKey ABI.
     digest = hashlib.sha256(json.dumps(epoch_sources, sort_keys=True).encode()).hexdigest()[:20]
     return {'epoch': 'materials-v1-' + digest, 'generator_sources': sources}

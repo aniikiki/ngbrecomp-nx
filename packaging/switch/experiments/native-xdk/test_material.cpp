@@ -11,8 +11,7 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-#include "gpu/state.h"
-#include "gpu/prepared.h"
+#include "gpu/backend.h"
 
 static std::vector<uint8_t> memory(64 * 1024 * 1024);
 constexpr uint32_t moving_material = 0x1200000;
@@ -213,6 +212,7 @@ static void TestPreparedMaterial() {
         W32(stage + 4, base + 0x1d00);
         for (unsigned w = 9; w <= 17; ++w) W32(a + 4*w, 0x100 + w);
         for (unsigned w = 4; w <= 14; ++w) W32(stage + 4*w, 0x200 + w);
+        if (a >= base) mesh_assets::Register(a, base + 0x4000, static_cast<const uint32_t*>(ReadPtr(a + 32, 40)));
         W32(0x44b3c0, 1);
         material::Fixed<true>(a); texture(a);
         material::PrepareMesh(a, slot, [](uint32_t,uint32_t,uint32_t){ return true; });

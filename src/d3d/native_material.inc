@@ -1,6 +1,7 @@
 // Included by hle.cpp after native_device.inc. This is the title's material
 // submission (0030B7E0 + 0030BA30), not another implementation of the XDK.
 // Keep the title's cache coherent: effects also inspect and update it inline.
+#include "native_mesh_assets.inc"
 namespace material {
 constexpr uint32_t cache_base = 0x9776c8;
 
@@ -69,31 +70,30 @@ static void BindVertex(uint32_t address) {
     SetDrawStream(0, buffer, stride);
 }
 
-template<bool Prepared> void WriteFixed(Tables<Prepared>& t, const uint32_t* m, uint32_t fog) {
-    t.Deferred(0x977868, 102, m[8], 0x1200);
+template<bool Prepared> void WriteFixed(Tables<Prepared>& t, const uint32_t* settings, uint32_t fog) {
+    t.Deferred(0x977868, 102, settings[0], 0x1200);
     t.Deferred(0x977840, 92, fog, 0x2000);
-    t.Simple(0x9777bc, 59, 0x304, m[10]);
+    t.Simple(0x9777bc, 59, 0x304, settings[2]);
     t.Simple(0x9777c4, 61, 0x340, 0);
-    t.Complex(0x97791c, 147, m[12]);
-    t.Complex(0x9778f4, 137, m[13]);
-    t.Simple(0x9777c8, 62, 0x344, m[14]);
-    t.Simple(0x9777cc, 63, 0x348, m[15]);
-    t.Complex(0x977910, 144, m[16]);
-    t.Simple(0x9777ec, 71, 0x368, m[17]);
+    t.Complex(0x97791c, 147, settings[4]);
+    t.Complex(0x9778f4, 137, settings[5]);
+    t.Simple(0x9777c8, 62, 0x344, settings[6]);
+    t.Simple(0x9777cc, 63, 0x348, settings[7]);
+    t.Complex(0x977910, 144, settings[8]);
+    t.Simple(0x9777ec, 71, 0x368, settings[9]);
     t.Complex(0x97790c, 143, 1);
-    t.Simple(0x9777d0, 64, 0x35c, m[11]);
+    t.Simple(0x9777d0, 64, 0x35c, settings[3]);
 }
 
 // Effects can edit either the descriptor or the title's active registers
 // between two instances. Compare the contiguous groups in register order.
-static bool FixedBound(const uint32_t* m, const uint32_t* cache, uint32_t fog) {
+static bool FixedBound(const uint32_t* settings, const uint32_t* cache, uint32_t fog,
+                       const uint32_t (&blend)[4], const uint32_t (&depth_stencil)[2]) {
     auto reg = [&](uint32_t address) -> const uint32_t& { return cache[(address - cache_base) / 4]; };
-    const uint32_t blend[] = {0, m[14], m[15], m[11]};
-    const uint32_t depth_stencil[] = {1, m[16]};
     return !std::memcmp(&reg(0x9777c4), blend, sizeof blend) &&
         !std::memcmp(&reg(0x97790c), depth_stencil, sizeof depth_stencil) &&
-        reg(0x977868) == m[8] && reg(0x977840) == fog && reg(0x9777bc) == m[10] &&
-        reg(0x97791c) == m[12] && reg(0x9778f4) == m[13] && reg(0x9777ec) == m[17];
+        reg(0x977868) == settings[0] && reg(0x977840) == fog && reg(0x9777bc) == settings[2] &&
+        reg(0x97791c) == settings[4] && reg(0x9778f4) == settings[5] && reg(0x9777ec) == settings[9];
 }
 
 // The game compares floats numerically. Signed zero can reuse the current
@@ -111,11 +111,23 @@ static bool LightingBound(const float* current, const float* wanted) {
 #endif
 }
 
-template<bool Prepared> void FixedParameters(uint32_t address, const uint32_t* m, const uint32_t* cache) {
-    const uint32_t fog = m[9] && R32(0x44b3c0);
-    if (!FixedBound(m, cache, fog)) {
+template<bool Prepared> void FixedParameters(uint32_t address, const uint32_t* m, const uint32_t* cache,
+                                            mesh_assets::Mesh* mesh = nullptr) {
+    const uint32_t* settings = m + 8;
+    const uint32_t fog = settings[1] && R32(0x44b3c0);
+    bool fixed_bound;
+    if (mesh) {
+        auto& fixed = mesh->fixed;
+        if (std::memcmp(fixed.source, settings, sizeof fixed.source)) fixed.Decode(settings);
+        settings = fixed.source;
+        fixed_bound = FixedBound(settings, cache, fog, fixed.blend, fixed.stencil);
+    } else {
+        const uint32_t blend[] = {0, settings[6], settings[7], settings[3]}, stencil[] = {1, settings[8]};
+        fixed_bound = FixedBound(settings, cache, fog, blend, stencil);
+    }
+    if (!fixed_bound) {
         Tables<Prepared> t;
-        WriteFixed(t, m, fog);
+        WriteFixed(t, settings, fog);
     }
     if (!m[8]) return;
 
@@ -236,7 +248,7 @@ bool PrepareMesh(uint32_t address, uint32_t return_slot, BeginStage begin_stage)
     BindVertex(address);
     const auto* m = static_cast<const uint32_t*>(ReadPtr(address, 0x60));
     const auto* cache = static_cast<const uint32_t*>(ReadPtr(cache_base, 0x520));
-    FixedParameters<true>(address, m, cache);
+    FixedParameters<true>(address, m, cache, mesh_assets::Find(address));
 
     // Fixed and lighting writes are complete. Use the live layout, including
     // the extra lighting block on lit meshes, before entering the first stage.

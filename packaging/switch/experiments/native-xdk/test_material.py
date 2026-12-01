@@ -18,7 +18,7 @@ for address in ('0030B7E0', '0030BA30', '0030D630'):
     assert match, address
     reference.append(match[0])
 (out / 'reference.inc').write_text('\n'.join(reference))
-command = ['clang++', '-std=c++17', '-O2', '-fno-strict-aliasing', '-ffp-contract=off',
+command = ['clang++', '-std=c++20', '-O2', '-fno-strict-aliasing', '-ffp-contract=off',
            '-I' + str(out), '-I' + str(root / 'src/d3d'),
            str(Path(__file__).with_suffix('.cpp')), '-o', str(out / 'test')]
 subprocess.run(command, check=True)

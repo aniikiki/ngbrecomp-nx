@@ -173,8 +173,6 @@ struct IndexSlot {
     const uint8_t* source = nullptr;
     unsigned count = 0;
     std::shared_ptr<const IndexSnapshot> snapshot;
-    uint64_t owner_batch = 0;
-    uint32_t owner_position = 0;
 };
 #endif
 
@@ -459,8 +457,7 @@ public:
 #ifdef NGB_DIRECT3D
             if (immutable) {
                 c.d = 2;
-                c.size = uint32_t(cur_->index_snapshots.size());
-                cur_->index_snapshots.push_back(immutable);
+                c.size = RetainIndices(immutable);
             } else if (CaptureIndices(indices, count, c.size)) c.d = 2;
             else
 #endif
@@ -666,6 +663,18 @@ private:
     }
 
 #ifdef NGB_DIRECT3D
+    // Both model archives and live index buffers can submit the same mesh
+    // several times per batch. A table collision merely adds another reference.
+    uint32_t RetainIndices(const std::shared_ptr<const IndexSnapshot>& snapshot) {
+        auto& slot = index_positions_[snapshot->id % std::size(index_positions_)];
+        if (slot.snapshot != snapshot->id || slot.batch != cur_->id) {
+            uint32_t position = uint32_t(cur_->index_snapshots.size());
+            cur_->index_snapshots.push_back(snapshot);
+            slot = {snapshot->id, cur_->id, position};
+        }
+        return slot.position;
+    }
+
     // Promote a recurring source only on its second use. Pending batches own
     // immutable snapshots; a guest overwrite or a cache collision can't change them.
     bool CaptureIndices(const uint8_t* src, unsigned count, uint32_t& position) {
@@ -693,14 +702,8 @@ private:
             std::vector<uint16_t> copy(count);
             std::memcpy(copy.data(), src, bytes);
             slot.snapshot = std::make_shared<IndexSnapshot>(std::move(copy));
-            slot.owner_batch = 0;
         }
-        if (slot.owner_batch != cur_->id) {
-            slot.owner_position = uint32_t(cur_->index_snapshots.size());
-            cur_->index_snapshots.push_back(slot.snapshot);
-            slot.owner_batch = cur_->id;
-        }
-        position = slot.owner_position;
+        position = RetainIndices(slot.snapshot);
         return true;
     }
 
@@ -1625,6 +1628,8 @@ private:
     // Two recurring meshes can share a set without evicting each other.
     // The total number of retained snapshots stays bounded at 2,048.
     static constexpr size_t kIndexSets = 1024;
+    struct IndexPosition { uint64_t snapshot, batch; uint32_t position; };
+    IndexPosition index_positions_[kIndexSets]{};
     IndexSlot index_slots_[kIndexSets][2]{};
     uint8_t index_victim_[kIndexSets]{};
     unsigned index_hits_ = 0;
