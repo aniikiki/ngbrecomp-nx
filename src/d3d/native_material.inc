@@ -96,34 +96,55 @@ static bool FixedBound(const uint32_t* m, const uint32_t* cache, uint32_t fog) {
         reg(0x97791c) == m[12] && reg(0x9778f4) == m[13] && reg(0x9777ec) == m[17];
 }
 
-template<bool Prepared> void FixedParameters(uint32_t address) {
-    const auto* m = static_cast<const uint32_t*>(ReadPtr(address, 0x60));
+// The game compares floats numerically. Signed zero can reuse the current
+// constants, while a NaN must still publish the lighting block to the device.
+static bool LightingBound(const float* current, const float* wanted) {
+#if defined(__aarch64__)
+    auto same = vceqq_f32(vld1q_f32(current), vld1q_f32(wanted));
+    for (unsigned i = 4; i < 16; i += 4)
+        same = vandq_u32(same, vceqq_f32(vld1q_f32(current + i), vld1q_f32(wanted + i)));
+    return vminvq_u32(same) && current[16] == wanted[16];
+#else
+    for (unsigned i = 0; i < 17; ++i)
+        if (current[i] != wanted[i]) return false;
+    return true;
+#endif
+}
+
+template<bool Prepared> void FixedParameters(uint32_t address, const uint32_t* m, const uint32_t* cache) {
     const uint32_t fog = m[9] && R32(0x44b3c0);
-    const auto* cache = static_cast<const uint32_t*>(ReadPtr(cache_base, 0x977920 - cache_base));
-    const bool changed = !FixedBound(m, cache, fog);
-    if (!changed && !m[8]) return;
-    Tables<Prepared> t;
-    if (changed) WriteFixed(t, m, fog);
+    if (!FixedBound(m, cache, fog)) {
+        Tables<Prepared> t;
+        WriteFixed(t, m, fog);
+    }
     if (!m[8]) return;
 
-    const auto* lighting = static_cast<const float*>(ReadPtr(address + 0x60, 0x50));
-    const auto* previous = reinterpret_cast<const float*>(&t.Cached(0x977b78));
-    bool same = true;
-    // The title compares floats, so signed zero is equal and NaN is different.
-    for (unsigned i = 0; i < 17; ++i) same &= previous[i] == lighting[i];
-    if (!same) {
-        std::memcpy(&t.Cached(0x977b78), lighting, 17 * 4);
-        std::memcpy(HostPtr(R32(kDevicePtr) + 0xf00, 17 * 4), lighting, 17 * 4);
+    const auto* light = static_cast<const uint32_t*>(ReadPtr(address + 0x60, 0x50));
+    const auto* current = cache + (0x977b78 - cache_base) / 4;
+    const bool bound = LightingBound(reinterpret_cast<const float*>(current), reinterpret_cast<const float*>(light));
+    if (bound && cache[(0x97786c - cache_base) / 4] == light[17] &&
+        cache[(0x97788c - cache_base) / 4] == light[18] &&
+        cache[(0x977890 - cache_base) / 4] == light[19]) return;
+
+    Tables<Prepared> t;
+    if (!bound) {
+        std::memcpy(&t.Cached(0x977b78), light, 17 * 4);
+        std::memcpy(HostPtr(R32(kDevicePtr) + 0xf00, 17 * 4), light, 17 * 4);
         if constexpr (Prepared) {
-            if (native_mesh_coherent) std::memcpy(g_state.material.data(), lighting, 17 * 4);
+            if (native_mesh_coherent) std::memcpy(g_state.material.data(), light, 17 * 4);
             native_mesh_changed |= gpu::PreparedState::Material;
         }
         t.dirty |= 0x9000;
     }
-    const auto* l = reinterpret_cast<const uint32_t*>(lighting);
-    t.Deferred(0x97786c, 103, l[17], 0x3000);
-    t.Deferred(0x97788c, 111, l[18], 0x1000);
-    t.Deferred(0x977890, 112, l[19], 0x1000);
+    t.Deferred(0x97786c, 103, light[17], 0x3000);
+    t.Deferred(0x97788c, 111, light[18], 0x1000);
+    t.Deferred(0x977890, 112, light[19], 0x1000);
+}
+
+template<bool Prepared> void FixedParameters(uint32_t address) {
+    const auto* m = static_cast<const uint32_t*>(ReadPtr(address, 0x60));
+    const auto* cache = static_cast<const uint32_t*>(ReadPtr(cache_base, 0x520));
+    FixedParameters<Prepared>(address, m, cache);
 }
 
 template<bool Prepared = false> void Fixed(uint32_t address) {
@@ -159,16 +180,18 @@ static void ApplyCombiner(Tables<Prepared>& t, unsigned stage, const uint32_t* w
         t.Texture(stage, 0x9779a8 + i * 4, 12 + i, wanted[i], 0x800);
 }
 
-template<bool Prepared = false> void Texture(unsigned stage, uint32_t address) {
-    uint32_t handle = R32(address + 4), cache = 0x977968 + stage * 4;
+template<bool Prepared = false> void Texture(unsigned stage, uint32_t address, const uint32_t* source = nullptr) {
+    uint32_t handle = source ? source[1] : R32(address + 4);
+    uint32_t cache = 0x977968 + stage * 4;
     if (R32(cache) != handle) {
         W32(cache, handle);
         NativeBind(R32(kNativeDevice + 0xf88 + stage * 4), handle);
         W32(kNativeDevice + 0xf88 + stage * 4, handle);
         g_state.textures[stage] = handle;
         native_mesh_changed |= gpu::PreparedState::TexturesAndPalettes | gpu::PreparedState::HeaderBindings | gpu::PreparedState::HeaderWrite(handle);
+        source = nullptr; // A release can re-enter the title and replace or edit this page.
     }
-    const auto* m = static_cast<const uint32_t*>(ReadPtr(address, 0x40));
+    const auto* m = source ? source : static_cast<const uint32_t*>(ReadPtr(address, 0x40));
     // Animated frames often change only the binding above. Compare the live
     // title registers before mapping the tables containing the write targets.
     constexpr uint32_t filter_base = 0x977984;
@@ -211,31 +234,24 @@ template<bool Prepared = false> void Texture(unsigned stage, uint32_t address) {
 template<class BeginStage>
 bool PrepareMesh(uint32_t address, uint32_t return_slot, BeginStage begin_stage) {
     BindVertex(address);
-    // Binding can release the previous resource and call back into the title.
-    // Only borrow this view once the bind completes.
-    const auto* m = (address && !(address & 3))
-        ? static_cast<const uint32_t*>(kernel::ReadPage(address, 0xa0)) : nullptr;
-    if (!m || m[2] != 1 || m[8] || (m[20] & 255) || m[39]) {
-        FixedParameters<true>(address);
-        return false;
-    }
-    const auto* cache = static_cast<const uint32_t*>(ReadPtr(cache_base, 0x9779ec - cache_base));
-    const uint32_t fog = m[9] && R32(0x44b3c0);
-    if (!FixedBound(m, cache, fog)) {
-        // A descriptor in the title's register area can alias the writes
-        // below. The ordinary routine observes each change in guest order.
-        if ((address & 0x7fffffffu) < cache_base + 0x520) {
-            FixedParameters<true>(address);
-            return false;
-        }
-        Tables<true> t;
-        WriteFixed(t, m, fog);
-    }
-    // The emulated call stores a return address before reading the texture.
+    const auto* m = static_cast<const uint32_t*>(ReadPtr(address, 0x60));
+    const auto* cache = static_cast<const uint32_t*>(ReadPtr(cache_base, 0x520));
+    FixedParameters<true>(address, m, cache);
+
+    // Fixed and lighting writes are complete. Use the live layout, including
+    // the extra lighting block on lit meshes, before entering the first stage.
+    if (m[2] != 1 || (m[20] & 255)) return false;
+    const uint32_t start = address & 0x7fffffffu;
+    const uint32_t texture = address + 0x60 + (m[8] ? 0x50 : 0);
+    const uint32_t bytes = texture - address + 0x40;
     const uint32_t slot = return_slot & 0x7fffffffu;
-    if ((slot & 3) || slot - (address & 0x7fffffffu) < 0xa0 || slot - cache_base < 0x520) return false;
-    if (!begin_stage(address, return_slot)) return false;
-    Texture<true>(0, address + 0x60);
+    if (((address | slot) & 3) || start < cache_base + 0x520 ||
+        slot - start < bytes || slot - cache_base < 0x520) return false;
+    const auto* surface = static_cast<const uint32_t*>(kernel::ReadPage(address, bytes));
+    if (!surface) return false;
+    const uint32_t* sampler = surface + (texture - address) / 4;
+    if (sampler[15] || !begin_stage(address, return_slot, texture)) return false;
+    Texture<true>(0, texture, sampler);
     return true;
 }
 

@@ -19,7 +19,7 @@ reference = reference.replace('RECOMP_ABI_CALL(0x0030BA30u, sub_0030BA30)', 'ngb
 (out / 'reference_mesh.inc').write_text(reference)
 (out / 'reference_model.inc').write_text(functions(['003078B0','00307A10']))
 adapter = (root / 'src/d3d/native_mesh.inc').read_text()
-setters = ('simple', 'disable', 'unbind', 'modulate')
+setters = ('simple', 'disable', 'unbind', 'end_stage', 'modulate')
 line_setters = ('diffuse', 'unlit')
 (out / 'line_setters.inc').write_text('\n'.join(
     re.search(r'extern "C" ((?:void|uint32_t) ngb_d3d_line_' + name + r'\([^)]*\) \{.*?\n})', adapter, re.S)[1]

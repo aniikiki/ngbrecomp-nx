@@ -10,6 +10,7 @@ unsigned ngb_d3d_model_suspend(void);
 void ngb_d3d_model_resume(unsigned depth);
 void ngb_d3d_mesh_simple(uint32_t cache, unsigned state, unsigned method, uint32_t value);
 void ngb_d3d_mesh_disable(unsigned stage);
+void ngb_d3d_mesh_end_stage(unsigned stage);
 void ngb_d3d_mesh_unbind(unsigned stage);
 void ngb_d3d_mesh_modulate(unsigned stage, uint32_t color);
 void ngb_d3d_mesh_draw(uint32_t material);
@@ -137,13 +138,13 @@ static void mesh_command_call(uint32_t ret)
 /* The fixed-material call and the first texture call reuse the same stack
  * slot. Check after binding the vertex buffer, since its release can run
  * guest code. A due scheduler poll stays in the ordinary stage loop. */
-int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot)
+int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot, uint32_t texture)
 {
     if (mesh_next_entry_can_yield() || MEM32(return_slot + 0x20) != address) return 0;
     ++ngb_guest_polls;
     ecx = address;
     eax = 0;
-    edi = address + 0x60;
+    edi = texture;
     MEM32(return_slot) = 0x0030BD7Eu;
     return 1;
 }
@@ -250,8 +251,7 @@ static void mesh_body(void)
         } else esi = 1;
         if (bp < 4) {
             edi = MEM32(0xc0ebb0);
-            ngb_d3d_mesh_disable(bp);
-            ngb_d3d_mesh_unbind(bp);
+            ngb_d3d_mesh_end_stage(bp);
             MEM32(0xc0ebb0) = bp;
             while (bp < edi) {
                 mesh_poll(); ++bp;

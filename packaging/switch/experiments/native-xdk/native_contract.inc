@@ -102,6 +102,25 @@ extern "C" void ngb_d3d_native_test(void) {
     call(D3DF_D3DDevice_SetPalette, 0, 0, {0});
     require(R32(palette) == 0x00830001, 3);
 
+    // Meshes can use packed headers in high memory. Exercise both an ordinary
+    // header and one whose reference count and fence live on different pages.
+    uint32_t packed = NativeData(8192) | 0x80000000u;
+    uint32_t saved_fence = R32(kNativeDevice + 0x2c);
+    for (uint32_t offset : {64u, 4092u}) {
+        uint32_t header = packed + offset;
+        W32(header, 0x40001); W32(header + 4, 0x1234); W32(header + 8, 0);
+        W32(kNativeDevice + 0x2c, 123);
+        NativeBind(0, header); NativeBind(0, header); NativeBind(header, header);
+        require(R32(header) == 0x140001 && !R32(header + 8), 0x510);
+        NativeBind(header, 0);
+        require(R32(header) == 0xc0001 && R32(header + 8) == 123, 0x511);
+        W32(kNativeDevice + 0x2c, 124);
+        NativeBind(header, 0);
+        require(R32(header) == 0x40001 && R32(header + 4) == 0x1234 && R32(header + 8) == 124, 0x512);
+    }
+    W32(kNativeDevice + 0x2c, saved_fence);
+    require(ngb_contiguous_free(packed), 0x513);
+
     // A bound surface keeps both its parent texture and its data alive after
     // the caller releases its public references.
     uint32_t texture = NativeHeader(20);

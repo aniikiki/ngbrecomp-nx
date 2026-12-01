@@ -45,13 +45,13 @@ extern "C" int ngb_d3d_mesh_allowed(uint32_t address) {
     ++native_mesh_attempts;
     return ngb_native_mesh_enabled && NativeMeshEnabled() && R32(address + 8) <= 4;
 }
-extern "C" int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot);
+extern "C" int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot, uint32_t texture);
 extern "C" int ngb_d3d_mesh_fixed(uint32_t address, uint32_t return_slot) {
     NativeFlush(); NativeDiagScope diag(ND_STATE);
     ++material_batches;
-    return material::PrepareMesh(address, return_slot, [](uint32_t mesh, uint32_t slot) {
+    return material::PrepareMesh(address, return_slot, [](uint32_t mesh, uint32_t slot, uint32_t texture) {
         return !native_flushing && (!native_push || R32(kNativeDevice) == native_read) &&
-            ngb_direct_begin_texture_stage(mesh, slot);
+            ngb_direct_begin_texture_stage(mesh, slot, texture);
     });
 }
 extern "C" int ngb_d3d_mesh_texture(unsigned stage, uint32_t address) {
@@ -98,6 +98,15 @@ extern "C" void ngb_d3d_mesh_unbind(unsigned stage) {
     W32(kNativeDevice + 0xf88 + stage * 4, 0);
     g_state.textures[stage] = 0;
     native_mesh_changed |= Groups::TexturesAndPalettes | Groups::HeaderBindings;
+}
+// The first unused stage usually stays disabled from the previous mesh.
+// Its colour, alpha and resource registers share one guest page.
+extern "C" void ngb_d3d_mesh_end_stage(unsigned stage) {
+    constexpr uint32_t bindings = 0x977968, ops = 0x9779a8;
+    const auto* active = static_cast<const uint32_t*>(ReadPtr(bindings, ops - bindings + 3 * 128 + 20));
+    const auto* stage_ops = active + (ops - bindings) / 4 + stage * 32;
+    if (stage_ops[0] != 1 || stage_ops[4] != 1) ngb_d3d_mesh_disable(stage);
+    if (active[stage]) ngb_d3d_mesh_unbind(stage);
 }
 extern "C" void ngb_d3d_mesh_modulate(unsigned stage, uint32_t color) {
     // Fading particles reuse the same stage and change only its colour.

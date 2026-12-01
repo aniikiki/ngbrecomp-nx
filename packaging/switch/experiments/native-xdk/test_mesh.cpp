@@ -45,7 +45,7 @@ int ngb_d3d_mesh_allowed(uint32_t a) { return MEM32(a+8)<=4; }
 uint32_t ngb_native_mesh_enabled=1;
 int ngb_direct_material_fixed() { material::Fixed(esi); esp+=4;return 1; }
 int ngb_direct_material_texture() { material::Texture(eax,edi);esp+=4;return 1; }
-int ngb_direct_begin_texture_stage(uint32_t, uint32_t);
+int ngb_direct_begin_texture_stage(uint32_t, uint32_t, uint32_t);
 int ngb_d3d_mesh_fixed(uint32_t a,uint32_t slot) { return material::PrepareMesh(a,slot,ngb_direct_begin_texture_stage); }
 int ngb_d3d_mesh_texture(unsigned s,uint32_t a) { if(s>=4)return 0;material::Texture<true>(s,a);return 1; }
 void sub_0036FDB8() { eax=uint32_t(int32_t(std::trunc(g_fp_stack[g_fp_top])));g_fp_top=(g_fp_top+1)&7;esp+=4; }
@@ -138,16 +138,18 @@ void ngb_d3d_model_world(uint32_t m) {
 
 static void test_texture_stage_poll() {
     constexpr uint32_t mat = 0x1200000, vertex = mat + 0x1000, commands = mat + 0x200;
-    for (unsigned mode = 0; mode < 3; ++mode) {
+    for (bool lit : {false, true}) for (unsigned mode = 0; mode < 3; ++mode) {
         for (auto r : ranges) std::memset(HostPtr(r.start, r.size), 0, r.size);
         g_state = {}; g_df = 0; native_mesh_coherent = false;
         W32(kDevicePtr, kNativeDevice); W32(mat + 4, vertex); W32(mat + 8, 1);
-        W32(mat + 0x64, 0x1201800); W32(0xc0ebb0, 1); MEMF(0x4148c8) = 1;
-        material::Fixed<true>(mat); material::Texture<true>(0, mat + 0x60);
-        if (!material::PrepareMesh(mat, top - 64, [](uint32_t,uint32_t){ return true; })) std::abort();
+        W32(mat + 0x20, lit);
+        uint32_t stage = mat + (lit ? 0xb0 : 0x60);
+        W32(stage + 4, 0x1201800); W32(0xc0ebb0, 1); MEMF(0x4148c8) = 1;
+        material::Fixed<true>(mat); material::Texture<true>(0, stage);
+        if (!material::PrepareMesh(mat, top - 64, [](uint32_t,uint32_t,uint32_t){ return true; })) std::abort();
         esp = top; PUSH32(esp, 0x3f800000); PUSH32(esp, commands); PUSH32(esp, mat); PUSH32(esp, 0);
         ngb_poll_mask = 7; ngb_guest_polls = mode == 1 ? 7 : 0; ngb_pending_dpcs = mode == 2;
-        observe_poll = [](uint64_t) { W32(mat + 0x64, 0x1201a00); };
+        observe_poll = [](uint64_t) { W32(mat + (R32(mat + 0x20) ? 0xb0 : 0x60) + 4, 0x1201a00); };
         if (!ngb_direct_mesh() || g_state.textures[0] != (mode ? 0x1201a00u : 0x1201800u) ||
             esp != top - 12 || ngb_guest_polls != (mode == 1 ? 8u : 1u)) std::abort();
         observe_poll = nullptr;

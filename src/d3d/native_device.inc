@@ -179,13 +179,31 @@ void NativeBind(uint32_t old_resource, uint32_t resource) {
     }
     if (old_resource) {
         NativeResourceTrace(old_resource, 2);
-        if (!(R32(old_resource) & 0x780000)) ngb_stop("native binding imbalance", old_resource);
-        uint32_t common = R32(old_resource);
-        if ((common & 0x780000) == 0x80000 && (common & 0x70000) == 0x50000 && R32(old_resource + 20))
-            NativeBind(R32(old_resource + 20), 0);
-        W32(old_resource + 8, R32(kNativeDevice + 0x2c));
-        W32(old_resource, R32(old_resource) - 0x80000);
-        if (!(R32(old_resource) & 0x78ffff)) NativeDestroy(old_resource);
+        // The fence and internal reference count are fields of one resource
+        // header. A writable mapping keeps the runtime's page tracking intact.
+        const auto* span = (old_resource & 3) ? nullptr :
+            static_cast<const uint32_t*>(kernel::ReadPage(old_resource, 12));
+        uint32_t common = span ? span[0] : R32(old_resource);
+        if (!(common & 0x780000)) ngb_stop("native binding imbalance", old_resource);
+        if ((common & 0x780000) == 0x80000 && (common & 0x70000) == 0x50000) {
+            if (uint32_t parent = R32(old_resource + 20)) {
+                NativeBind(parent, 0);
+                // Releasing the parent can execute the guest allocator.
+                span = nullptr;
+            }
+        }
+        uint32_t fence = R32(kNativeDevice + 0x2c);
+        if (span) {
+            auto* header = static_cast<uint32_t*>(HostPtr(old_resource, 12));
+            header[2] = fence;
+            common -= 0x80000;
+            header[0] = common;
+        } else {
+            W32(old_resource + 8, fence);
+            W32(old_resource, R32(old_resource) - 0x80000);
+            common = R32(old_resource);
+        }
+        if (!(common & 0x78ffff)) NativeDestroy(old_resource);
     }
 }
 

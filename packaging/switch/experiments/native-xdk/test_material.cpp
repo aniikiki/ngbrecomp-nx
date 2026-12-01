@@ -15,7 +15,13 @@
 #include "gpu/prepared.h"
 
 static std::vector<uint8_t> memory(64 * 1024 * 1024);
+constexpr uint32_t moving_material = 0x1200000;
+alignas(16) static std::array<uint8_t, 4096> replacement_page;
+static uint32_t remap_on_bind;
+static bool remapped;
 void* HostPtr(uint32_t a, size_t n = 4) {
+    if (remapped && a - moving_material < replacement_page.size() &&
+        n <= replacement_page.size() - (a - moving_material)) return replacement_page.data() + (a - moving_material);
     if (uint64_t(a) + n > memory.size()) std::abort();
     return memory.data() + a;
 }
@@ -42,6 +48,7 @@ static uint32_t bind_mutation, bind_xor = 1;
 void NativeBind(uint32_t old, uint32_t next) {
     if (old != next) {
         bindings.push_back({old, next});
+        if (remap_on_bind && next == remap_on_bind) remapped = true;
         if (bind_mutation) W32(bind_mutation, R32(bind_mutation) ^ bind_xor);
         native_mesh_changed |= Groups::HeaderWrite(old) | Groups::HeaderWrite(next);
     }
@@ -191,21 +198,27 @@ static void TestPreparedMaterial() {
         uint32_t t = a + 0x60 + (R32(a + 0x20) ? 0x50 : 0) + first * 0x40;
         for (unsigned i = first; i < R32(a + 8); ++i, t += 0x40) material::Texture<true>(i, t);
     };
-    for (unsigned test = 0; test < 68; ++test) {
+    for (bool lit : {false, true}) for (unsigned test = 0; test < 68; ++test) {
         for (auto r : ranges) std::memset(HostPtr(r.start, r.size), 0, r.size);
         g_state = {}; bindings.clear(); native_mesh_coherent = true; bind_mutation = 0; bind_xor = 1;
         uint32_t a = test == 57 ? base + 0xfa0 : test == 62 ? 0x977400 : base, slot = top;
         W32(kDevicePtr, kNativeDevice); W32(a + 4, vertex); W32(a + 8, 1);
         W32(vertex, 0x142); W32(vertex + 8, base + 0x1c00); W32(vertex + 16, 24);
-        W32(a + 0x64, base + 0x1d00);
+        W32(a + 0x20, lit);
+        const uint32_t stage = a + (lit ? 0xb0 : 0x60);
+        if (lit) {
+            for (unsigned i = 0; i < 17; ++i) MEMF(a + 0x60 + 4*i) = float(i) / 8;
+            W32(a + 0xa4, 1); W32(a + 0xa8, 2); W32(a + 0xac, 3);
+        }
+        W32(stage + 4, base + 0x1d00);
         for (unsigned w = 9; w <= 17; ++w) W32(a + 4*w, 0x100 + w);
-        for (unsigned w = 4; w <= 14; ++w) W32(a + 0x60 + 4*w, 0x200 + w);
+        for (unsigned w = 4; w <= 14; ++w) W32(stage + 4*w, 0x200 + w);
         W32(0x44b3c0, 1);
         material::Fixed<true>(a); texture(a);
-        material::PrepareMesh(a, slot, [](uint32_t,uint32_t){ return true; });
+        material::PrepareMesh(a, slot, [](uint32_t,uint32_t,uint32_t){ return true; });
         if (test >= 1 && test <= 10) W32(a + 4*(test + 7), R32(a + 4*(test + 7)) ^ 1);
         if (test >= 11 && test <= 22) {
-            uint32_t field = a + 0x60 + 4*(test - 7);
+            uint32_t field = stage + 4*(test - 7);
             W32(field, R32(field) ^ 1);
         }
         if (test >= 23 && test < 23 + std::size(cached)) {
@@ -214,8 +227,8 @@ static void TestPreparedMaterial() {
         }
         switch (test) {
         case 50: W32(0x44b3c0, 0); break;
-        case 51: W32(a + 0x64, base + 0x1e00); break;
-        case 52: W32(vertex + 8, base + 0x1f00); bind_mutation = a + 0x70; break;
+        case 51: W32(stage + 4, base + 0x1e00); break;
+        case 52: W32(vertex + 8, base + 0x1f00); bind_mutation = stage + 0x10; break;
         case 53: W32(a + 0x50, 1); break;
         case 54: W32(a + 8, 2); break;
         case 55: slot = a + 0x70; break;
@@ -226,31 +239,77 @@ static void TestPreparedMaterial() {
         case 61: W32(vertex, 0x144); break;
         case 62: W32(a + 0x38, 1); break;
         case 63: slot = (a + 0x70) | 0x80000000u; break;
-        case 64: W32(a + 0x64, base + 0x1e00); bind_mutation = a + 0x70; break;
-        case 65: W32(a + 0x64, base + 0x1e00); bind_mutation = a + 8; break;
-        case 66: W32(a + 0x64, base + 0x1e00); bind_mutation = a + 8; bind_xor = 3; break;
-        case 67: W32(a + 0x64, base + 0x1e00); break;
+        case 64: W32(stage + 4, base + 0x1e00); bind_mutation = stage + 0x10; break;
+        case 65: W32(stage + 4, base + 0x1e00); bind_mutation = a + 8; break;
+        case 66: W32(stage + 4, base + 0x1e00); bind_mutation = a + 8; bind_xor = 3; break;
+        case 67: W32(stage + 4, base + 0x1e00); break;
         }
         Snapshot before; bindings.clear(); native_mesh_changed = 0;
         material::Fixed<true>(a); texture(a);
         Snapshot expected; auto ordered = bindings; uint32_t changed = native_mesh_changed;
         before.Restore(); native_mesh_changed = 0;
-        bool ready = material::PrepareMesh(a, slot, [test](uint32_t,uint32_t){ return test != 67; });
+        bool ready = material::PrepareMesh(a, slot, [test](uint32_t,uint32_t,uint32_t){ return test != 67; });
         texture(a, ready ? 1 : 0);
         Snapshot actual;
         bool must_fall_back = (test >= 53 && test <= 58) || test == 60 || test == 62 || test == 63 || test == 67;
         if (actual.bytes != expected.bytes || std::memcmp(&actual.state, &expected.state, sizeof(gpu::State)) ||
             ordered != bindings || changed != native_mesh_changed ||
             (must_fall_back && ready) || ((test == 0 || test == 61 || (test >= 64 && test <= 66)) && !ready)) {
-            std::fprintf(stderr, "prepared material case %u failed, stage ready %d\n", test, ready);
+            std::fprintf(stderr, "prepared material case %u lit %d failed, stage ready %d\n", test, lit, ready);
             std::abort();
         }
     }
     native_mesh_coherent = false; bind_mutation = 0; bind_xor = 1;
 }
+// A binding can release an allocation and map different backing memory at
+// the same guest address before the title reads the sampler.
+static void TestRemappedSampler() {
+    constexpr uint32_t a = moving_material, vertex = a + 0x1800, handle = a + 0x1d00;
+    for (bool lit : {false, true}) {
+        for (auto r : ranges) std::memset(HostPtr(r.start, r.size), 0, r.size);
+        g_state = {};
+        W32(kDevicePtr, kNativeDevice); W32(a + 4, vertex); W32(a + 8, 1); W32(a + 0x20, lit);
+        uint32_t texture = a + (lit ? 0xb0 : 0x60);
+        W32(texture + 4, handle); W32(texture + 16, 3);
+        std::memcpy(replacement_page.data(), HostPtr(a, 4096), 4096);
+        const uint32_t live_op = 4;
+        std::memcpy(replacement_page.data() + (texture - a) + 16, &live_op, 4);
+        remap_on_bind = handle;
+        bool ready = material::PrepareMesh(a, 0x3000000, [](uint32_t,uint32_t,uint32_t){ return true; });
+        if (!ready || !remapped || R32(0x9779a8) != live_op || g_state.textures[0] != handle) std::abort();
+        remap_on_bind = 0; remapped = false;
+    }
+}
+
+// Start with live constants and dirty bits that differ from the title cache.
+// Equal numeric values must preserve those bytes, including the sign of zero.
+static void TestLightingReuse() {
+    constexpr uint32_t a = 0x1200000, light = a + 0x60, prev = 0x977b78;
+    for (unsigned word = 0; word < 20; ++word) for (unsigned change = 0; change < 4; ++change) {
+        for (auto r : ranges) std::memset(HostPtr(r.start, r.size), 0, r.size);
+        g_state = {}; W32(kDevicePtr, kNativeDevice); W32(a + 4, a + 0x1000); W32(a + 0x20, 1);
+        Reference(a);
+        W32(0x3d83d0, 0);
+        std::memset(HostPtr(kNativeDevice + 0xf00, 68), 0x5a, 68);
+        const uint32_t values[] = {0, 0x80000000u, 0x7fc00012u, 0x3f800000u};
+        W32(light + 4 * word, values[change]);
+        // A cached NaN with the same payload is still unequal to itself.
+        if (word < 17 && change == 2) W32(prev + 4 * word, values[change]);
+        Snapshot before;
+        Reference(a);
+        Snapshot expected;
+        before.Restore();
+        material::Fixed(a);
+        Snapshot actual;
+        if (actual.bytes != expected.bytes) std::abort();
+    }
+}
+
 int main() {
     TestCombiner();
     TestPreparedMaterial();
+    TestLightingReuse();
+    TestRemappedSampler();
     std::mt19937 random(0x30bca0);
     constexpr uint32_t address=0x1200000, vertex=0x1201000;
     for(unsigned test=0;test<20000;++test) {
