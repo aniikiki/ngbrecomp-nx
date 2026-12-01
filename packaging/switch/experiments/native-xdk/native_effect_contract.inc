@@ -248,10 +248,15 @@ static void NativeBillboardContract() {
         const unsigned count = long_strip ? std::size(indices) : 4;
         auto strip = reinterpret_cast<const uint8_t*>(indices + std::size(indices) - count);
         std::array<uint32_t, width * height> reference{};
+        const uint32_t common = R32(texture), stamp = R32(texture + 8);
         for (bool batch : {false, true}) {
             uint64_t before = ngb_test_instanced_draws(last == 3);
             g_backend->Clear(s, 0, nullptr, gpu::kClearTarget | gpu::kClearZ, background, 1, 0);
             for (unsigned i = 0; i < gpu::kBillboardsPerDraw + 7; ++i) {
+                // A rebind changes the guest's ownership and use stamp. The
+                // same picture must still batch when its descriptor is intact.
+                W32(texture, common ^ ((i & 1u) << 19));
+                W32(texture + 8, stamp + i + 1);
                 // Same guest address and count, different final triangle and fetch bounds.
                 if (long_strip || layer_order) indices[std::size(indices) - 1] = (i / 4) % 2 ? 0 : last;
                 s.transforms[256][12] = i % 2 ? .45f : -.45f;
@@ -269,6 +274,7 @@ static void NativeBillboardContract() {
                 else g_backend->Draw(s, 6, 0, count, strip);
                 if (!batch) g_backend->Fence(); // submit individually through the same API
             }
+            W32(texture + 8, stamp + gpu::kBillboardsPerDraw + 8);
             g_backend->Draw(s, 6, 0, count, strip); // state inherited from the last instance
             g_backend->Sync(output.data, gpu::TotalSize(output));
             if ((ngb_test_instanced_draws(last == 3) != before) != (batch && can_batch))
@@ -283,6 +289,8 @@ static void NativeBillboardContract() {
         if (std::none_of(reference.begin(), reference.end(), [background](uint32_t c) {
                 return c != background && (c & 0xffffff) && (c >> 24) && (c >> 24) < 255;
             })) ngb_stop("billboard contract drew no translucent colour", last);
+        W32(texture, common);
+        W32(texture + 8, stamp);
         return reference;
     };
     NativeMixedStateContract(s, output);

@@ -945,6 +945,7 @@ private:
     struct SentHeader {
         HeaderCopy copy{};
 #ifdef NGB_DIRECT3D
+        bool captured = false;
         uint64_t batch = 0;
         uint32_t data = 0, parent = 0;
         // Entries in the lifetime maps are never erased. Their addresses
@@ -966,24 +967,27 @@ private:
     Recent texture_headers_[4]{}, palette_headers_[4]{}, stream_headers_[16]{}, target_headers_[2]{};
     bool primary_headers_only_ = false;
 
+    // Capture the fields used by a draw. The guest's external and binding
+    // reference counts and its last-use stamp change on ordinary rebinds.
+    // They remain live in guest memory and never change a GPU descriptor.
+    static HeaderCopy DrawHeader(uint32_t header, uint32_t& parent) {
+        HeaderCopy now{};
+        const auto* page = static_cast<const uint8_t*>(kernel::ReadPage(header, 24));
+        std::memcpy(now.w, page ? page : kernel::ReadPtr(header, 8), 8);
+        now.w[0] &= ~0x0078ffffu;
+        const uint32_t type = now.w[0] & 0x70000;
+        if (type >= 0x20000 && type != 0x30000)
+            std::memcpy(now.w + 3, page ? page + 12 : kernel::ReadPtr(header + 12, 8), 8);
+        parent = 0;
+        if (type == 0x50000)
+            std::memcpy(&parent, page ? page + 20 : kernel::ReadPtr(header + 20, 4), 4);
+        return now;
+    }
     bool HeaderStillCurrent(uint32_t header, const SentHeader& sent) const {
-        if (sent.batch != cur_->id) return false;
-        const uint32_t type = sent.copy.w[0] & 0x70000;
-        const size_t bytes = type < 0x20000 || type == 0x30000 ? 12 : sizeof(sent.copy.w);
-        // A surface's parent is a lifetime alias after the five render words.
-        // Re-read live bytes, since the title can edit a header between draws.
-        auto* words = static_cast<const uint8_t*>(kernel::ReadPage(header, bytes + (type == 0x50000 ? 4 : 0)));
-        if (!words) {
-            if (std::memcmp(kernel::ReadPtr(header, 12), sent.copy.w, 12)) return false;
-            if (bytes > 12 && std::memcmp(kernel::ReadPtr(header + 12, 8), sent.copy.w + 3, 8)) return false;
-            return type != 0x50000 || kernel::R32(header + 20) == sent.parent;
-        }
-        if (std::memcmp(words, sent.copy.w, 12)) return false;
-        if (bytes > 12 && std::memcmp(words + 12, sent.copy.w + 3, 8)) return false;
-        if (type != 0x50000) return true;
+        if (!sent.captured || sent.batch != cur_->id) return false;
         uint32_t parent;
-        std::memcpy(&parent, words + bytes, sizeof parent);
-        return parent == sent.parent;
+        auto now = DrawHeader(header, parent);
+        return parent == sent.parent && !std::memcmp(now.w, sent.copy.w, sizeof now.w);
     }
 #endif
     void SendHeader(uint32_t header) {
@@ -992,19 +996,19 @@ private:
     void SendHeader(uint32_t header, Recent& r) {
         if (r.key != header) r = RecentHeader(header);
         auto& sent = *r.entry;
-#ifdef NGB_DIRECT3D
-        if (HeaderStillCurrent(header, sent)) return;
-#endif
+#ifndef NGB_DIRECT3D
         HeaderCopy now{};
         // VB, IB and palette headers end after the third word.
         std::memcpy(now.w, kernel::ReadPtr(header, 12), 12);
         const uint32_t type = now.w[0] & 0x70000;
         if (type >= 0x20000 && type != 0x30000)
             std::memcpy(now.w + 3, kernel::ReadPtr(header + 12, 8), 8);
-#ifdef NGB_DIRECT3D
+        if (!std::memcmp(sent.copy.w, now.w, sizeof now.w)) return;
+#else
+        uint32_t parent;
+        HeaderCopy now = DrawHeader(header, parent);
         if (ngb_d3d_native_enabled()) {
             const uint32_t data = now.w[1] & 0x0fffffffu;
-            const uint32_t parent = type == 0x50000 ? kernel::R32(header + 20) : 0;
             // The maps retain the last batch using each alias. A model can
             // bind the same backing store many times inside one batch.
             if (sent.batch != cur_->id || sent.data != data || sent.parent != parent) {
@@ -1018,8 +1022,9 @@ private:
                 sent.parent = parent;
             }
         }
+        if (sent.captured && !std::memcmp(sent.copy.w, now.w, sizeof now.w)) return;
+        sent.captured = true;
 #endif
-        if (!std::memcmp(sent.copy.w, now.w, sizeof now.w)) return;
         sent.copy = now;
         HeaderSend h{header, {}};
         std::memcpy(h.w, now.w, sizeof h.w);

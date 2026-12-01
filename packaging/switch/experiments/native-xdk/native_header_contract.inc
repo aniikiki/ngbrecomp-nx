@@ -100,7 +100,11 @@ void NativeHeaderContract() {
         state.textures[0] = resource;
         g_backend->Clear(state, 0, nullptr, gpu::kClearTarget, index, 1, 0);
     };
-    record_resource(82, 0x30001, 4);
+    // The first descriptor can have zero graphics fields. It must still
+    // shadow the guest address while the render thread is stalled.
+    W32(resource + 4, 0);
+    record_resource(82, 1, 4);
+    W32(resource + 4, data);
     record_resource(83, 0x40001, 8);
     record_resource(84, 0x40001, 16);
     record_resource(85, 0x30001, 4);
