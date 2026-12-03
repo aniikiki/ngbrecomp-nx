@@ -40,6 +40,7 @@
 #include "gpu/headers.h"
 #ifdef NGB_DIRECT3D
 #include "gpu/shaders.h"
+#include "scene_recipe.h"
 #include "gpu/texture.h"
 #endif
 #include "gpu/vertex.h"
@@ -142,8 +143,9 @@ struct ParticleIndices {
     uint32_t offset = 0, count = 0;
     IndexBounds bounds{};
     uint16_t quad = 0; // one-based topology for indices drawn from four local vertices
+    uint32_t retained = 0; // one-based immutable geometry slot in this batch
     bool Same(const ParticleIndices& other) const {
-        return quad == other.quad && count == other.count && offset == other.offset;
+        return quad == other.quad && count == other.count && offset == other.offset && retained == other.retained;
     }
 };
 // Four local vertices have only 256 possible ordered strips, including
@@ -416,9 +418,10 @@ public:
             RecordLines(s, prim, changes, effect);
             return;
         }
-        if (thread_ && prim == 6 && !start && indices && count >= 3 && count <= 32 &&
-            effect == CombatEffect::None && !recording_visibility_ && CanInstanceBillboards(s)) {
-            RecordParticleStrip(s, indices, count, changes);
+        const bool resident_instance = immutable && ngb_scene_enabled;
+        if (thread_ && prim == 6 && !start && indices && count >= 3 && (count <= 32 || resident_instance) &&
+            effect == CombatEffect::None && !recording_visibility_ && CanInstanceBillboards(s, resident_instance)) {
+            RecordParticleStrip(s, indices, count, changes, immutable);
             return;
         }
         const size_t before = cur_->cmds.size();
@@ -831,8 +834,11 @@ private:
 #endif
 
 #ifdef NGB_DIRECT3D
-    static bool CanInstanceBillboards(const State& s) {
-        if (s.vs_handle != 0x142 || s.ps || s.rs[kRsLighting] || s.rs[kRsVertexBlend] ||
+    static bool CanInstanceBillboards(const State& s, bool resident) {
+        // Resident rigid models can use the same per-instance world matrix
+        // and colour as a sprite. Exclude XYZRHW, skinned and shader handles.
+        bool rigid = resident && (s.vs_handle & 0x400f) == 2 && s.vs_handle < 0x10000;
+        if ((!rigid && s.vs_handle != 0x142) || s.ps || s.rs[kRsLighting] || s.rs[kRsVertexBlend] ||
             !s.rs[kRsZEnable] || !s.simple[kMBlendEnable / 4] || s.simple[kMSrcBlend / 4] != 0x302 ||
             (s.simple[kMDestBlend / 4] != 1 && s.simple[kMDestBlend / 4] != 0x303) ||
             s.simple[kMBlendOp / 4] != 0x8006) return false;
@@ -875,10 +881,13 @@ private:
         return mesh;
     }
 
-    void RecordParticleStrip(const State& s, const uint8_t* indices, uint32_t count, PreparedState changes) {
+    void RecordParticleStrip(const State& s, const uint8_t* indices, uint32_t count, PreparedState changes,
+                             const std::shared_ptr<const IndexSnapshot>& immutable) {
         // Replay restores these four values for each run/instance. Keeping them
         // out of state deltas also handles a one-particle run between two lines.
-        const auto mesh = ParticleMesh(indices, count);
+        const ParticleIndices mesh = immutable && ngb_scene_enabled
+            ? ParticleIndices{0, count, immutable->bounds, 0, 1 + RetainIndices(immutable)}
+            : ParticleMesh(indices, count);
         const BillboardInstance instance{s.transforms[256], s.rs[kRsTextureFactor]};
         State& sent = recorded_[size_t(DrawState::Particles)].value;
         instance.Apply(sent);
@@ -1546,9 +1555,14 @@ private:
                 for (const auto& strip : std::span(b.strips).subspan(c.a, c.c)) {
                     state.streams[0] = strip.stream;
                     state.textures[0] = strip.texture;
-                    const uint8_t* index_data = strip.indices.quad
-                        ? reinterpret_cast<const uint8_t*>(quad_topologies[strip.indices.quad - 1].indices.data())
-                        : b.bytes.data() + strip.indices.offset;
+                    const uint8_t* index_data;
+                    if (strip.indices.retained) {
+                        index_data = b.index_snapshots[strip.indices.retained - 1]->data();
+                    } else if (strip.indices.quad) {
+                        index_data = reinterpret_cast<const uint8_t*>(quad_topologies[strip.indices.quad - 1].indices.data());
+                    } else {
+                        index_data = b.bytes.data() + strip.indices.offset;
+                    }
                     std::span<const uint8_t> indices(index_data, strip.indices.count * sizeof(uint16_t));
                     auto particles = std::span(b.billboards).subspan(strip.first, strip.count);
                     if (strip.count == 1) {

@@ -39,6 +39,11 @@ static void sub_00011110(void) { abort(); }
 static void sub_001CA850(void) { abort(); }
 #include "reference.inc"
 #include "direct/native_order_insert.inc"
+#include "../../../../src/d3d/scene_recipe.h"
+
+unsigned ngb_scene_enabled = 1, ngb_native_mesh_enabled = 1;
+const NgbSceneRecipe* ngb_scene_recipe(uint32_t model) { (void)model; return NULL; }
+#include "direct/native_scene.inc"
 
 enum { node=0x610000, world=0x950180, camera=0x977ce0, matrix_slot=0x950440, stack=0x1101000 };
 struct Output {
@@ -215,12 +220,54 @@ static void test_segment(void)
         assert(!memcmp(&control,&candidate,sizeof control));
     }
 }
+static void test_scene_line_geometry(void) {
+    const unsigned styles[] = {0x61, 0x62, 0x15, 0x64};
+    const uint32_t item = node + 0x500, expected = stack + 0x400, bp = stack + 0x80;
+    static unsigned char *pages[16384];
+    pages[node >> 12] = ngb_fast_ram + (node & ~4095u);
+    ngb_guest_banks[0] = pages;
+    for (unsigned count = 2; count <= 16; ++count) for (unsigned trial = 0; trial < 128; ++trial) {
+        seed(trial);
+        ngb_guest_polls = 0; ngb_poll_mask = 0x7fffffffu;
+        ebx = item; edi = node; eax = 0; edx = node + 8;
+        g_fp_top = trial % 8;
+        g_fp_control_word = ((trial % 4) << 10) | ((trial & 4) ? 0x300 : 0);
+        for (unsigned i = 0; i < 8; ++i) g_fp_stack[i] = 11 + i;
+        MEM32(item) = expected; MEM16(node + 0x21e) = count;
+        MEM16(node + 0x218) = 1 + trial % 37;
+        MEM32(node + 0x210) = trial % (1 + MEM16(node + 0x218));
+        unsigned style = styles[(trial / 8) % 4];
+        MEM8(node + 0x230) = style;
+        MEM8(node + 0x22f) = MEM8(node + 0x226) = 1;
+        MEMF(0x4148c8) = 1; MEMF(0x414920) = 255;
+        MEM32(esp + 0x1c) = edx; MEM32(esp + 0x20) = MEM32(esp + 0x24) = 0;
+        MEMF(esp + 0x28) = 1.f / (float)(count - 1);
+        for (unsigned i = 0; i < count; ++i) {
+            MEMF(node + 16*i) = i + .25f;
+            MEMF(node + 16*i + 4) = -2.75f * i;
+            MEMF(node + 16*i + 8) = trial;
+        }
+        MEM32(node + 0x20c) = trial | 0xabcd00;
+        ref_segment(bp);
+        MEM32(0x954724) = scene_pool; MEM32(0x9546a4) = 0;
+        MEM32(0x308cc4 + 12) = 0x308cb9;
+        MEM32(0x9ac484) = MEM32(0x9ac488) = 0;
+        MEM32(0x125908) = 0x1257b2; MEM8(0x12591c + style - 0xe) = 0;
+        const float z[4] = {0, 0, 1, 0};
+        assert(scene_line(node, z) == 2);
+        assert(!memcmp(ngb_fast_ram + expected, ngb_fast_ram + 0x9ac490, 16 * count));
+    }
+    ngb_guest_banks[0] = NULL;
+    puts("PASS: 1920 original Xbox vs native strip vertex and color comparisons");
+}
+
 int main(void) {
     ngb_fast_ram=calloc(1,NGB_RAM_BYTES); assert(ngb_fast_ram);
     for(unsigned i=0;i<NGB_RAM_BYTES/4096;i++) ngb_fast_page_bytes[i]=4096;
     test_order_insert();
     test_packets();
     test_segment();
+    test_scene_line_geometry();
     for(unsigned trial=0;trial<128;trial++) for(unsigned which=0;which<4;which++) {
         const uint32_t bp=stack+0x80; struct Output ref={0}, got={0};
         seed(trial);

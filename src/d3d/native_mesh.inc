@@ -23,7 +23,12 @@ static const uint8_t* MeshLoadSpan(uint32_t address, unsigned bytes) {
 // longer model indices resident, bounded to 8 MiB across all mesh slots.
 static bool ResidentIndexCount(uint32_t count) { return count >= 64 && count <= 2048; }
 
-extern "C" void ngb_d3d_mesh_archive_released(uint32_t archive) { mesh_assets::ReleaseArchive(archive); }
+#include "native_scene_assets.inc"
+
+extern "C" void ngb_d3d_mesh_archive_released(uint32_t archive) {
+    mesh_assets::ReleaseArchive(archive);
+    ReleaseSceneArchive(archive);
+}
 
 extern "C" void ngb_d3d_mesh_loaded(uint32_t address, uint32_t iterator) {
     if ((address & 3) || (address & 0x7fffffffu) < material::cache_base + 0x520 ||
@@ -213,6 +218,8 @@ extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
         Draw(6, 0, count, live, true, effect);
     }
 }
+#include "native_scene_draw.inc"
+
 extern "C" void ngb_d3d_mesh_stats(uint64_t out[8]) {
     out[0] = native_frames; out[1] = ngb_native_mesh_enabled;
     out[2] = native_mesh_attempts; out[3] = native_mesh_batches;

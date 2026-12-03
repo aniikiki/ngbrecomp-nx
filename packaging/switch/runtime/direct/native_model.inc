@@ -3,6 +3,10 @@
 void ngb_d3d_model_scope(int enter);
 void ngb_d3d_model_world(uint32_t matrix);
 
+#ifdef NGB_NATIVE_XDK
+unsigned ngb_scene_draw_parts(uint32_t model, unsigned first, int pass, uint32_t opacity, unsigned weight);
+#endif
+
 static int model_body(int filtered, int list_owns_state)
 {
     if (g_df) return 0;
@@ -44,6 +48,24 @@ static int model_body(int filtered, int list_owns_state)
         edi = model + 0x94; esi = 0;
         unsigned count = MEM32(model + 8);
         while (esi < count) {
+#ifdef NGB_NATIVE_XDK
+            if (list_owns_state && !bp && !ebx && !ngb_pending_dpcs) {
+                uint32_t opacity = MEM32(esp + (filtered ? 0x30 : 0x2c));
+                float alpha;
+                memcpy(&alpha, &opacity, 4);
+                unsigned weight = 255;
+                if (alpha > 0 && alpha < 1)
+                    weight = (unsigned)RECOMP_FP_PC((double)alpha * 255.0);
+                unsigned taken = ngb_scene_draw_parts(model, esi, filtered ? MEM8(esp + 0x2c) : -1, opacity, weight);
+                if (taken) {
+                    esi += taken; edi += 32 * taken;
+                    MEM32(esp + 0x14) = MEM32(esp + 0x18) = MEM32(esp + 0x1c) = 0;
+                    mesh_poll();
+                    edx = MEM32(esp + 0x28); model = MEM32(esp + 0x24); count = MEM32(model + 8);
+                    continue;
+                }
+            }
+#endif
             // A mesh without override commands has three consecutive polls
             // (four after the first mesh) around clearing its command slots.
             // Combine tickets only if none can run guest code.

@@ -190,6 +190,23 @@ static void render_lit_model(void)
     esp += 4;
 }
 
+#ifdef NGB_NATIVE_XDK
+int ngb_scene_draw_instance(uint32_t payload, unsigned weight, int enter_scope);
+
+static int render_scene_instance(uint32_t node, int *owns_state) {
+    if (MEM32(node + 4) != 0x001cb260 || g_df || ngb_pending_dpcs) return 0;
+    uint32_t instance = MEM32(node);
+    if (MEM32(instance + 20)) return 0;
+    int32_t phase = (int32_t)MEM32(0xd21e48), last = (int32_t)MEM32(0xd21e40);
+    if (phase > 1 && (int64_t)phase > (int64_t)last + 1) return 0;
+    float alpha = MEMF(instance + 16);
+    unsigned weight = (alpha > 0 && alpha < 1) ? (unsigned)RECOMP_FP_PC((double)alpha * 255.0) : 255;
+    if (!ngb_scene_draw_instance(instance, weight, !*owns_state)) return 0;
+    *owns_state = 1;
+    return 1;
+}
+#endif
+
 /* Consume successive child links on the game stack. The return frames stay
  * visible to the scheduler. After every draw, reread the sibling link so a
  * callback can relink the tree before the next draw is selected. */
@@ -203,6 +220,12 @@ static void render_list_walk(int *owns_state)
         while (esi) {
             mesh_poll();
             eax = MEM32(esi + 12);
+#ifdef NGB_NATIVE_XDK
+            if (!eax && render_scene_instance(esi, owns_state)) {
+                esi = MEM32(esi + 16);
+                continue;
+            }
+#endif
             PUSH32(esp, eax);
             PUSH32(esp, 0x00308D69u);
             RECOMP_ENTRY(0x00308D50u);
@@ -214,6 +237,13 @@ static void render_list_walk(int *owns_state)
         esp += 4;
         if (!depth) return;
         --depth;
+#ifdef NGB_NATIVE_XDK
+        if (render_scene_instance(esi, owns_state)) {
+            esi = MEM32(esi + 16);
+            esp += 4;
+            continue;
+        }
+#endif
         ecx = MEM32(esi);
         uint32_t before = esp;
         PUSH32(esp, ecx);

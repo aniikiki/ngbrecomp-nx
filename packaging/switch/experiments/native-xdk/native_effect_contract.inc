@@ -242,11 +242,18 @@ static void NativeBillboardContract() {
     if (!gpu::Describe(surface, output)) ngb_stop("billboard contract target", surface);
     int layer_order = 0;
     bool clipped_spray = false;
-    auto check = [&](uint16_t last, unsigned mask, bool can_batch, uint32_t background = 0, bool zero_last = false, bool long_strip = false) {
+    auto check = [&](uint16_t last, unsigned mask, bool can_batch, uint32_t background = 0, bool zero_last = false, bool long_strip = false, bool resident = false) {
         if (gpu::FixedTextureSampleMask(s) != mask) ngb_stop("billboard contract sampler mask", mask);
-        uint16_t indices[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, last};
-        const unsigned count = long_strip ? std::size(indices) : 4;
-        auto strip = reinterpret_cast<const uint8_t*>(indices + std::size(indices) - count);
+        std::vector<uint16_t> indices(resident ? 96 : 14);
+        indices[indices.size()-3] = 1; indices[indices.size()-2] = 2; indices.back() = last;
+        const unsigned count = long_strip || resident ? unsigned(indices.size()) : 4;
+        auto strip = reinterpret_cast<const uint8_t*>(indices.data() + indices.size() - count);
+        std::shared_ptr<const gpu::IndexSnapshot> meshes[2];
+        if (resident) {
+            auto other = indices; other.back() = 0;
+            meshes[0] = std::make_shared<gpu::IndexSnapshot>(indices);
+            meshes[1] = std::make_shared<gpu::IndexSnapshot>(std::move(other));
+        }
         std::array<uint32_t, width * height> reference{};
         const uint32_t common = R32(texture), stamp = R32(texture + 8);
         for (bool batch : {false, true}) {
@@ -258,7 +265,7 @@ static void NativeBillboardContract() {
                 W32(texture, common ^ ((i & 1u) << 19));
                 W32(texture + 8, stamp + i + 1);
                 // Same guest address and count, different final triangle and fetch bounds.
-                if (long_strip || layer_order) indices[std::size(indices) - 1] = (i / 4) % 2 ? 0 : last;
+                if (long_strip || layer_order || resident) indices.back() = (i / 4) % 2 ? 0 : last;
                 s.transforms[256][12] = i % 2 ? .45f : -.45f;
                 s.rs[gpu::kRsTextureFactor] = 0x2008050bu + (i % 3) * 0x04020100u;
                 if (layer_order) {
@@ -270,7 +277,8 @@ static void NativeBillboardContract() {
                 if (zero_last && i == gpu::kBillboardsPerDraw + 6) s.rs[gpu::kRsTextureFactor] &= 0xffffff;
                 if (clipped_spray && i == gpu::kBillboardsPerDraw + 6) s.rs[gpu::kRsTextureFactor] = 0x00ffffff;
                 s.simple[gpu::kMColorWriteEnable / 4] = i < gpu::kBillboardsPerDraw + 2 ? 0x01010101 : 0x00010000;
-                if (i % 2) g_backend->DrawPrepared(s, 6, 0, count, strip, {0, ~0u});
+                if (resident && batch) g_backend->DrawSnapshot(s, 6, 0, meshes[(i / 4) % 2], {0, ~0u}, gpu::CombatEffect::None);
+                else if (i % 2) g_backend->DrawPrepared(s, 6, 0, count, strip, {0, ~0u});
                 else g_backend->Draw(s, 6, 0, count, strip);
                 if (!batch) g_backend->Fence(); // submit individually through the same API
             }
@@ -296,6 +304,15 @@ static void NativeBillboardContract() {
     NativeMixedStateContract(s, output);
     auto plain = check(3, 1, true);
     check(3, 1, true, 0, false, true);
+    check(3, 1, true, 0, false, true, true);
+    // Rigid XYZ/UV has no diffuse field. Keep the same stride and write UV
+    // where this declaration actually reads it.
+    s.vs_handle = 0x102;
+    for (unsigned i = 0; i < 4; ++i)
+        std::memcpy(HostPtr(vb + sizeof(Vertex)*i + 12, 8), &quad[i].u, 8);
+    check(3, 1, true, 0, false, true, true);
+    s.vs_handle = 0x142;
+    std::memcpy(HostPtr(vb, sizeof quad), quad, sizeof quad);
     tint[gpu::kTssTexCoordIndex] = 0x30001;
     tint[gpu::kTssTextureTransformFlags] = 0x102;
     s.tss[2][gpu::kTssTexCoordIndex] = 0x20002;

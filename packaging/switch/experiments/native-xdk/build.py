@@ -101,7 +101,7 @@ elif sys.argv[1] == 'host':
     for i, value in enumerate(link):
         if 'ngb_boot_code.dir/' in value and re.search(r'recomp_\d{4}\.o$', value):
             name = Path(value).stem + '.c.o'
-            link[i] = str(out / name if not control and name in ('recomp_0009.c.o','recomp_0028.c.o','recomp_0044.c.o','recomp_0045.c.o') else manifest[name])
+            link[i] = str(out / name if not control and name in ('recomp_0009.c.o','recomp_0016.c.o','recomp_0028.c.o','recomp_0044.c.o','recomp_0045.c.o') else manifest[name])
     link[1:1] = [str(full / 'entry.o'), str(full / 'gates.o'), str(base / 'native-regs/checkpoint.o')]
     prologue_flags = []
     if not control:
@@ -161,7 +161,7 @@ elif sys.argv[1] == 'host':
         return str(obj)
     driver = (experiment / 'replay.c').read_text()
     if diagnostics:
-        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.82,'))
+        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.83,'))
     runtime_source = (runtime / 'runtime.c').read_text().replace('RECOMP_TLS RecompRegs g_regs;', 'RecompRegs g_regs;')
     runtime_source = runtime_source.replace('        ngb_menu_draw(cursor);', '        extern void replay_unlock(uint32_t); replay_unlock(g_ebx);\n        ngb_menu_draw(cursor);')
     (sources / 'native-runtime.inc').write_text(runtime_source)
@@ -223,8 +223,10 @@ elif sys.argv[1] == 'host':
     inputs += [runtime / n for n in ('movie_audio.inc','audio_output.h','audio_output.inc')]
     if diagnostics:
         inputs += [experiment / 'story_gpu.inc']
+    inputs += [root / 'src/d3d' / n for n in ('scene_recipe.h', 'native_scene_assets.inc', 'native_scene_draw.inc')]
+    inputs += [runtime / 'direct/native_scene.inc', runtime / 'direct/native_scene_lines.inc']
     inputs += list(experiment.glob('*.py')) + [experiment / n for n in ('replay.c','native_contract.inc','native_lifetime_contract.inc','native_header_contract.inc','native_effect_contract.inc','test_pacing.cpp','test_combat_writer.c','test_material.cpp','test_mesh.cpp','test_simple.cpp')]
-    inputs += [experiment / n for n in ('native_submission_contract.inc','native_shader_contract.inc','test_submission.cpp')]
+    inputs += [experiment / n for n in ('test_scene.c','test_scene_assets.cpp','native_submission_contract.inc','native_shader_contract.inc','test_submission.cpp')]
     metadata = {**compatibility(), 'record_prewarm': record_prewarm,
                 'binary_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
                 'sources': {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}}

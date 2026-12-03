@@ -19,6 +19,8 @@ reference = reference.replace('RECOMP_ABI_CALL(0x0030BA30u, sub_0030BA30)', 'ngb
 (out / 'reference_mesh.inc').write_text(reference)
 (out / 'reference_model.inc').write_text(functions(['003078B0','00307A10']))
 adapter = (root / 'src/d3d/native_mesh.inc').read_text()
+scene = (root / 'src/d3d/native_scene_draw.inc').read_text()
+(out / 'scene_surface.inc').write_text(scene[:scene.index('// The returned prefix')])
 setters = ('simple', 'disable', 'unbind', 'end_stage', 'modulate')
 line_setters = ('diffuse', 'unlit')
 (out / 'line_setters.inc').write_text('\n'.join(
@@ -33,7 +35,7 @@ ordered += '\n' + functions(['001CB260', '001CB510'])
 source = (root / 'build/switch-runtime/gen/recomp_0029.c').read_text()
 (out / 'reference_render_list.inc').write_text(ordered + '\n' + functions(['00318410']))
 (out / 'reference_lights.inc').write_text(functions(['00318000','00317D10']))
-subprocess.run(['clang++','-std=c++17','-O2','-g','-fno-strict-aliasing','-ffp-contract=off',
+subprocess.run(['clang++','-std=c++20','-O2','-g','-fno-strict-aliasing','-ffp-contract=off',
     '-fsanitize=address,undefined','-Wno-parentheses-equality','-I'+str(out),'-I'+str(root/'src/d3d'),
     str(Path(__file__).with_suffix('.cpp')),'-o',str(out/'test')],check=True)
 subprocess.run([out/'test'],check=True)

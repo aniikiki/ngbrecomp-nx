@@ -71,6 +71,16 @@ def transform(s):
 ''' + arms + '\n    default: ' + site + '\n    }\n#undef PARTICLE_CALL\n'
     s = replace(s, site, direct)
     s = replace(s, '#include "recomp_funcs.h"', '#include "recomp_funcs.h"\n#include "particle_prepare.h"')
+    s = replace(s, 'loc_001254A0: ; ngb_guest_block_poll();', """loc_001254A0: ; ngb_guest_block_poll();
+    {
+        extern uint32_t ngb_scene_lines(uint32_t first);
+        uint32_t next = ngb_scene_lines(edi);
+        if (next != edi) {
+            edi = next;
+            if (!edi) goto loc_001258FB;
+            goto loc_001254A0;
+        }
+    }""")
     owner = 'RECOMP_ABI_CALL(0x001BDD10u, sub_001BDD10)'
     s = replace(s, owner, 'if (!particle_unlinked_owner()) ' + owner)
     s = replace(s, 'loc_00124812: ;', 'loc_00124812: ;\n    if (particle_move()) goto particle_age;')
@@ -92,7 +102,14 @@ def transform(s):
 __attribute__((visibility("hidden"))) int particle_submit_model(void)
 {
     if (!particle_model_packet()) return 0;
-    RECOMP_ABI_CALL(0x00308BC0u, sub_00308BC0);
+    extern int ngb_scene_fading_item(unsigned, uint32_t, uint32_t, uint32_t[3]);
+    uint32_t result[3], key = MEM32(edx + 8);
+    if (ngb_scene_fading_item(ecx, esi, key, result)) {
+        eax = result[0]; ecx = result[1]; edx = result[2];
+        // The descending float comparator leaves its input key in XMM0.
+        if (eax != edx) { float z; memcpy(&z, &key, 4); xmm0 = XMM_SCALAR(z); }
+        esp += 4;
+    } else RECOMP_ABI_CALL(0x00308BC0u, sub_00308BC0);
     particle_model_packet_return();
     return 1;
 }

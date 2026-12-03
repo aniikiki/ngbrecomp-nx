@@ -4,6 +4,7 @@
 #include "test_material.cpp"
 #undef main
 #include <cmath>
+#include <bit>
 
 Xmm xmm1;
 Xmm XMM_ZERO() { return {{0,0,0,0}}; }
@@ -136,6 +137,63 @@ void ngb_d3d_model_world(uint32_t m) {
 #include "test_model_lights.inc"
 #include "test_render_list.inc"
 
+static uint64_t native_mesh_attempts, native_mesh_batches, material_batches;
+namespace kernel { static uint8_t R8(uint32_t a) { return MEM8(a); } }
+#include "scene_surface.inc"
+
+static void test_scene_surfaces() {
+    constexpr uint32_t m = 0x1200000, vertex = m+0x1400, commands = m+0x1800;
+    constexpr uint32_t vb = 0x1203000, texture = 0x1204000;
+    unsigned compared = 0, declined = 0;
+    for (unsigned stages = 0; stages <= 4; ++stages) for (unsigned lit : {0u, 1u})
+    for (uint32_t blend : {1u, 0x302u}) for (float alpha : {.2f, .4f, .6f, .8f, 1.f}) {
+        for (auto r : ranges) std::memset(HostPtr(r.start,r.size),0,r.size);
+        bindings.clear(); events.clear(); draws.clear(); g_state = gpu::State{};
+        native_mesh_coherent = false; ngb_guest_polls = 0; ngb_poll_mask = 63;
+        MEM32(kDevicePtr) = kNativeDevice; MEM32(m+4) = vertex;
+        MEM32(m+8) = stages; MEM32(m+0x20) = lit; MEM32(m+0x38) = blend;
+        MEM32(m+16) = 1; MEM32(m+20) = vertex+0x80; MEM32(vertex+0x84) = vb;
+        MEM32(m+24) = 48; MEM32(m+28) = 1; MEMF(m+0x6c) = .75f;
+        MEM32(vertex) = 0x142; MEM32(vertex+8) = vb; MEM32(vertex+16) = 24;
+        MEM32(vb) = MEM32(texture) = 0x80001;
+        MEMF(0x4148c8) = 1.f; MEMF(0x414920) = 255.f; MEMF(0x41494c) = -1.f;
+        MEM32(0xc0ebb0) = 3;
+        unsigned tex = m + 0x60 + (lit ? 0x50 : 0);
+        for (unsigned i=0; i<stages; ++i) MEM32(tex+i*64+4) = texture;
+        esp = 0x3000000;
+        PUSH32(esp, std::bit_cast<uint32_t>(alpha)); PUSH32(esp, commands); PUSH32(esp,m); PUSH32(esp,0);
+        if (!SceneSimpleSurface(m, alpha, stages, tex)) { ++declined; continue; }
+        Snapshot before;
+        sub_0030BCA0(); SyncState(); Snapshot reference;
+        auto reference_draws = draws; auto reference_bindings = bindings;
+        before.Restore(); draws.clear(); native_mesh_coherent = false;
+        SceneDrawSurface(m, alpha, (unsigned)(alpha * 255.f), stages, tex); SyncState(); Snapshot actual;
+        if (actual.bytes != reference.bytes || reference_bindings != bindings || reference_draws.size() != draws.size()
+            || std::memcmp(&actual.state, &reference.state, sizeof(g_state))
+            || std::memcmp(draws.data(), reference_draws.data(), draws.size()*sizeof(g_state))) {
+            std::fprintf(stderr, "scene surface differs: stages=%u lit=%u blend=%x opacity=%g\n",stages,lit,blend,alpha);
+            std::abort();
+        }
+        ++compared;
+    }
+    // A callback or final resource release requires the original call frame.
+    MEM8(m+0x50) = 1;
+    if (SceneSimpleSurface(m,1,1,m+0x60)) std::abort();
+    MEM8(m+0x50) = 0; MEM32(0x3d93b0) = texture; MEM32(texture) = 0x80000;
+    if (SceneSimpleSurface(m,1,1,m+0x60)) std::abort();
+    MEM32(0x3d93b0) = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        MEM32(kNativeDevice + 0xf88 + 4*i) = texture;
+        MEM32(m + 0x64 + 64*i) = 0;
+    }
+    MEM32(texture) = 0x100000;  // Only the two stage bindings own this texture.
+    if (SceneSimpleSurface(m,1,2,m+0x60)) std::abort();
+    MEM32(texture) = 0x150001; MEM32(texture+20) = vb;
+    if (SceneSimpleSurface(m,1,2,m+0x60)) std::abort();
+    if (compared != 96 || declined != 4) std::abort();
+    std::printf("PASS: %u native scene surfaces match Xbox draw states, resource bindings and writes\n", compared);
+}
+
 static void test_texture_stage_poll() {
     constexpr uint32_t mat = 0x1200000, vertex = mat + 0x1000, commands = mat + 0x200;
     for (bool lit : {false, true}) for (unsigned mode = 0; mode < 3; ++mode) {
@@ -189,6 +247,7 @@ static void test_mesh_callback() {
 }
 
 int main() {
+    test_scene_surfaces();
     test_mesh_callback();
     test_model_lights();
     test_render_list();

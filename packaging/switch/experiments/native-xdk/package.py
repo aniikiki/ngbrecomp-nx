@@ -11,7 +11,7 @@ import sys
 from material_cache import compatibility
 
 root = Path('/work')
-version = '0.57.82'
+version = '0.57.83'
 (root / 'build/switch-runtime/history').mkdir(parents=True, exist_ok=True)
 assert '--seed' in sys.argv, 'supply the validated portable material seed with --seed'
 seed = Path(sys.argv[sys.argv.index('--seed') + 1]).resolve()
@@ -65,10 +65,10 @@ replace(" elf=d/'idx.elf';", """ from menu_profile import link_button_prompts, l
  link_profile(Path('/work'),d,link,sdk/'devkitA64/bin/aarch64-none-elf-gcc')
  elf=d/'idx.elf';""")
 replace(" handlers=[n for n in table", " assert all(n in table for n in [*disc_hooks,'ngb_encode_menu_profile','ngb_queue_menu_profile','ngb_retail_profile_encoder','ngb_retail_register_sprites','ngb_switch_xy_prompts'])\\n handlers=[n for n in table")
-replace("  regs.append(obj)", "  if u in (9,28,44,45): obj=base/'core-perf/native-xdk'/f'recomp_{u:04}.c.o'\\n  regs.append(obj)")
+replace("  regs.append(obj)", "  if u in (9,16,28,44,45): obj=base/'core-perf/native-xdk'/f'recomp_{u:04}.c.o'\\n  regs.append(obj)")
 replace(" assert (out/'linked-inputs.txt').read_bytes()==(base/'core-perf/opening-pixel-link-audit/linked-inputs.txt').read_bytes()", """ reference={Path(line.split()[1]).name:line for line in (base/'core-perf/native-xdk/retained-inputs.txt').read_text().splitlines()}
  actual={Path(line.split()[1]).name:line for line in (out/'linked-inputs.txt').read_text().splitlines()}
- replacements = ('recomp_0009.c.o','recomp_0028.c.o','recomp_0044.c.o','recomp_0045.c.o')
+ replacements = ('recomp_0009.c.o','recomp_0016.c.o','recomp_0028.c.o','recomp_0044.c.o','recomp_0045.c.o')
  assert len(actual)==47 and all(actual[n]==reference[n] for n in actual if n not in replacements)
  assert all('core-perf/native-xdk/' in actual[n] for n in replacements)""")
 '''
@@ -90,7 +90,9 @@ inputs += [root / 'packaging/switch/runtime' / n for n in ('runtime.c','runtime.
 inputs += [root / 'packaging/switch/runtime' / n for n in ('main.c','settings_panel.inc','settings_catalog.h','recomp_settings.h','scanout.c','scanout.h','combat_perf.h','combat_perf.inc','workers.inc')]
 inputs += [root / 'packaging/switch/runtime' / n for n in ('menu_gpu.c','pgraph_boot.c','player_diagnostics.h','diagnostics_flag.h','mission_perf.h','mission_perf.inc')]
 inputs += [experiment / n for n in ('build.py','package.py','material_cache.py','material_guest.py','story_gpu.py','disc_archives.py')]
-inputs += [experiment / 'particle_guest.py', root / 'packaging/switch/runtime/particle_prepare.h',
+inputs += [root / 'src/d3d' / n for n in ('scene_recipe.h', 'native_scene_assets.inc', 'native_scene_draw.inc')]
+inputs += [root / 'packaging/switch/runtime/direct' / n for n in ('native_scene.inc', 'native_scene_lines.inc')]
+inputs += [experiment / 'scene_guest.py', experiment / 'particle_guest.py', root / 'packaging/switch/runtime/particle_prepare.h',
            root / 'packaging/switch/runtime/direct/particle_profile.S', root / 'packaging/switch/runtime/direct/particle_packets.S', root / 'packaging/switch/runtime/matrix.h']
 inputs += [root / 'packaging/switch/runtime/button_prompts.c', root / 'packaging/switch/runtime/direct/button_prompts.S']
 inputs += [root / 'src/costume_menu.c', root / 'packaging/switch/runtime/costume_pictures.h', root / 'packaging/switch/settings/link.py']
@@ -117,6 +119,8 @@ manifest['native_material'] = json.loads(material_guest.read_text())
 assert manifest['native_material']['all_other_assembly_unchanged']
 assert manifest['native_material']['candidate_sha256'] == hashlib.sha256(
     (material_guest.parent / 'recomp_0028.c.o').read_bytes()).hexdigest()
+manifest['scene_guest'] = json.loads((material_guest.parent / 'scene-guest.json').read_text())
+assert manifest['scene_guest']['candidate_sha256'] == hashlib.sha256((material_guest.parent / 'recomp_0016.c.o').read_bytes()).hexdigest()
 particle_object = material_guest.parent / 'recomp_0009.c.o'
 manifest['particle_guest'] = json.loads((particle_object.parent / 'particle-guest.json').read_text())
 assert manifest['particle_guest']['candidate_sha256'] == hashlib.sha256(particle_object.read_bytes()).hexdigest()

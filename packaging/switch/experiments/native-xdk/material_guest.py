@@ -27,6 +27,9 @@ def mesh_asset_hooks(source):
                '\tmov w0,w24\n\tmov w1,w25\n\tbl ngb_d3d_mesh_loaded\n'
                '\tldp x4,x16,[sp,32]\n\tldp x2,x3,[sp,16]\n\tldp x0,x1,[sp],48\n')
     source = replace(source, '0030B2E0', advance, loaded + advance)
+    model_done = '.L17426:\n\tadd\tw0, w22, 20\n'
+    model_loaded = loaded.replace('mov w0,w24', 'mov w0,w22').replace('ngb_d3d_mesh_loaded', 'ngb_d3d_model_loaded')
+    source = replace(source, '0030B2E0', model_done, model_done.replace('\tadd', model_loaded + '\tadd'))
     # EDI is the archive base on entry to 0030B770. The checkpoint is an
     # ordinary call, and has already saved the guest function's return link.
     anchor = '\tbl ngb_reg_checkpoint\n\tadrp\tx1, ngb_guest_polls\n'
@@ -42,7 +45,7 @@ def build(root, out):
     end = source.index(';out.mkdir', start)
     retained = out.parent / 'native-material-pgo'
     source = source[:start] + 'out=Path(' + repr(str(retained)) + ')' + source[end:]
-    source = source.replace('for u in (2,10,16,28,29)', 'for u in (28,)')
+    source = source.replace('for u in (2,10,16,28,29)', 'for u in (16,28)')
     source = source.replace("for f in out.glob('recomp_*.s'):f.unlink()", '')
     saved = sys.argv
     try:
@@ -50,6 +53,8 @@ def build(root, out):
         exec(compile(source, str(path), 'exec'), {'__file__': str(path)})
     finally:
         sys.argv = saved
+    from scene_guest import install
+    install(root, out, retained)
     name = 'recomp_0028.c'
     reference = root / 'build/switch-runtime/core-perf/opening-partition-pgo' / (name + '.o')
     original = retained / (name + '.o')
@@ -157,5 +162,5 @@ def build(root, out):
         'candidate_sha256': digest(out / (name + '.o')),
         'redirected_calls': [address for address, _, _, _ in redirects],
         'replaced_entries': [address for address, _ in entries],
-        'model_resource_hooks': ['0030B68E', '0030B770'],
+        'model_resource_hooks': ['0030B68E', '0030B6A9', '0030B770'],
         'all_other_assembly_unchanged': True}, indent=2) + '\n')

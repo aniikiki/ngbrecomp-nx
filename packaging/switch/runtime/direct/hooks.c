@@ -274,6 +274,7 @@ int ngb_direct_material_texture(void)
 #include "native_render_list.inc"
 #ifdef NGB_NATIVE_XDK
 #include "native_order_insert.inc"
+#include "native_scene.inc"
 #endif
 #include "native_model_lights.inc"
 

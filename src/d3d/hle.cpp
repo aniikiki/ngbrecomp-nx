@@ -10,6 +10,9 @@ extern "C" void ngb_switch_frame(void);
 // NGB_RENDERER=mirror: every call still goes to the recompiled Direct3D (xemu draws and shows the
 // game); this keeps a copy of the state and draws it with the renderer as well, for comparing.
 #include "gpu/sync_constants.h"
+#include "scene_recipe.h"
+#include <bit>
+#include <cmath>
 #include "native_diag.h"
 #include "native_pacing.h"
 #include <algorithm>
