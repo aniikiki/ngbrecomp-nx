@@ -1,6 +1,6 @@
 /* IDs 0..39 match the upstream menu. 44 is the upstream Bow Crosshair.
  * Fixed platform rows are descriptive; never persist a value without a consumer. */
-enum { GRAPHICS,DISPLAY,SOUND,GAMEPLAY,CONTROLS,CHEATS,UNLOCKS,PAGES };
+enum { GRAPHICS,DISPLAY,SOUND,GAMEPLAY,CONTROLS,CHEATS,UNLOCKS,PAGES,CONFIG_ONLY=255 };
 static const char *const categories[PAGES]={"Graphics","Display","Sound","Gameplay","Controls","Cheats","Unlocks"};
 enum { SESSION=1, FIXED=2, BUTTON=4 };
 typedef struct {unsigned char page,id,initial,flags;const char *key,*label,*choices;} Preference;
@@ -23,8 +23,9 @@ static const Preference settings[]={
  TOGGLE(DISPLAY,8,"skip_intro","Skip startup movie",0,0),
  {SOUND,23,0,FIXED,"positional","Positional audio","Not supported"},
  {SOUND,25,0,FIXED,"audio_out","Audio output mode","System managed"},
- {GAMEPLAY,20,0,0,"quick_scale","Quick menu","Off|25%|50%|75%|100%"},
- TOGGLE(GAMEPLAY,19,"quick_pause","Quick menu pause",1,0),
+ /* Keep existing Quick Menu choices in the settings file, outside the visible pages. */
+ {CONFIG_ONLY,20,0,0,"quick_scale","Quick menu","Off|25%|50%|75%|100%"},
+ TOGGLE(CONFIG_ONLY,19,"quick_pause","Quick menu pause",1,0),
  {GAMEPLAY,31,0,0,"intercept","Intercept","Off|Black|Hurricane Pack"},
  TOGGLE(GAMEPLAY,33,"essence_charge","Essence-only charging",0,0),
  TOGGLE(GAMEPLAY,34,"skip_cutscene","Skip any cutscene",0,0),

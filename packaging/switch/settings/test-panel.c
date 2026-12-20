@@ -114,7 +114,8 @@ static void check_exit_choices(void){
 }
 int main(int argc,char**argv){
  assert(argc==2);ngb_fast_ram=calloc(1,0x1000000);prefs_load();assert(ngb_bind_third_person_start());
- FILE *legacy=fopen(PREF_FILE,"w");assert(legacy);fputs("third_person=0\nthird_y=1\n",legacy);assert(!fclose(legacy));
+ assert(!pref(20) && pref(19));
+ FILE *legacy=fopen(PREF_FILE,"w");assert(legacy);fputs("third_person=0\nthird_y=1\nquick_scale=3\nquick_pause=0\n",legacy);assert(!fclose(legacy));
  prefs_load();assert(ngb_bind_third_person_start() && pref(51));
  assert(prefs_save(46,0));prefs_load();assert(!ngb_bind_third_person_start() && pref(51));
  assert(prefs_save(255,0));assert(ngb_bind_third_person_start() && !pref(51));
@@ -125,17 +126,23 @@ int main(int argc,char**argv){
   * last controls row. The first/last page navigation must wrap independently. */
  for(unsigned c=0;c<PAGES;c++){
    key(1);unsigned n=0;for(unsigned j=0;j<COUNT;j++)n+=settings[j].page==c;
+   if(c==GAMEPLAY)assert(n==6);
    for(unsigned j=0;j<n;j++){unsigned v=atomic_load(&panel);assert(((v>>8)&255)==c+1 && (v&255)==j);draw_settings(NULL,v);if(j==0 || j+1==n)compare_display(v);key(8);}
    assert((atomic_load(&panel)&255)==0);key(2);key(8);
  }
  assert(prefs_save(68,13));assert(pref(68)==13);assert(prefs_save(255,0));assert(pref(68)==8);
  atomic_store(&value[11],1);assert(prefs_save(18,1));prefs_load();assert(!pref(11) && pref(18));
  for(int i=0;i<GAMEPLAY;i++)key(HidNpadButton_AnyDown);key(1);
- for(int i=0;i<6;i++)key(8);
+ /* Intercept is first. Wrap up to Bow crosshair, then move to Talisman. */
+ key(HidNpadButton_AnyRight);assert(pref(31)==1);
+ key(HidNpadButton_AnyLeft);assert(pref(31)==0);
+ key(HidNpadButton_AnyUp);assert((atomic_load(&panel)&255)==5);
+ key(HidNpadButton_AnyUp);
  assert(pref(43));check_death(1,1);check_death(0,0);
  key(1);assert(!pref(43));check_death(1,0);
  atomic_store(&value[43],1);prefs_load();assert(!pref(43));key(8);key(1);assert(pref(44));key(2);key(4);key(0);assert(!atomic_load(&panel));
  atomic_store(&value[44],0);prefs_load();assert(pref(44));
+ assert(ngb_switch_setting(20)==75 && !ngb_switch_setting(19));
  ngb_quick_set_game_dir(argv[1]);bow_loaded=ngb_crosshair_picture(bow_art,64);assert(bow_loaded);
  s_fp_seen=s_frame;
  for(int i=0;i<5;i++){
