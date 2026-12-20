@@ -147,6 +147,8 @@ def build(root, seed, out, version):
         runtime_command = next(shlex.split(c) for c in commands if c.endswith('/runtime.c'))
         link_menu_profile(root, d, link, runtime_command, work, OBJCOPY)
         link_button_prompts(root, d, link, OBJCOPY)
+        from arcade import link_arcade
+        link_arcade(root, d, link, CC, OBJCOPY)
         link_packets(root, d, link, CC)
         link_guest(root, native / 'guarded', d, link, CC)
         link_checked_blocks(root, native / 'guarded', d, link, CC, ['-DNGB_FAULT_ONLY'])

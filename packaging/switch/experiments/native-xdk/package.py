@@ -56,6 +56,10 @@ inputs += [experiment / 'scene_guest.py', root / 'packaging/switch/runtime/direc
 inputs += [root / 'packaging/switch/runtime/button_prompts.c', root / 'packaging/switch/runtime/direct/button_prompts.S']
 inputs += [root / 'src' / name for name in ('cheats.c', 'camera.c', 'quick_ui.c', 'quick_select.c')]
 inputs += [root / 'src/costume_menu.c', root / 'packaging/switch/runtime/costume_pictures.h', root / 'packaging/switch/settings/link.py']
+inputs += [experiment / 'arcade.py', root / 'tools/pipeline_trilogy.sh']
+inputs += sorted((root / 'packaging/switch/runtime/arcade').glob('*.[chS]'))
+inputs += sorted((root / 'src/recomp/gen_trilogy').glob('recomp_0*.c'))
+inputs += sorted((root / 'src/recomp/gen_trilogy').glob('recomp_*.h'))
 inputs += [experiment / 'menu_profile.py', root / 'packaging/switch/runtime/menu_profile.inc',
            root / 'packaging/switch/runtime/direct/menu_profile.S', root / 'packaging/switch/runtime/direct/disc_archives.S']
 inputs += [root / 'packaging/switch/runtime' / n for n in ('files.c','files.h','files_bridge.c','files_bridge.h','disc_reads.inc','disc_names.inc','ohci_boot.c','ohci_boot.h','opening_movie.c','prologue_stream.inc')]

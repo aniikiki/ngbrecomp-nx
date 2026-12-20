@@ -130,6 +130,8 @@ elif sys.argv[1] == 'host':
         from menu_profile import link_button_prompts, link_menu_profile
         link_menu_profile(root, out, link, next(c for c in commands if c[-1].endswith('/runtime_test.c')), host, 'objcopy')
         link_button_prompts(root, out, link, 'objcopy')
+        from arcade import link_arcade
+        link_arcade(root, out, link, 'cc', 'objcopy')
         if diagnostics:
             from particle_guest import link_profile
             link_profile(root, out, link, 'cc')
@@ -261,6 +263,10 @@ elif sys.argv[1] == 'host':
         inputs += [experiment / 'story_gpu.inc']
     inputs += [root / 'src/d3d' / n for n in ('scene_recipe.h', 'native_scene_assets.inc', 'native_scene_draw.inc')]
     inputs += [runtime / 'direct' / n for n in ('native_scene.inc', 'native_scene_lines.inc', 'scene_bounds.S')]
+    if not control:
+        inputs += sorted((runtime / 'arcade').glob('*.[chS]'))
+        inputs += sorted((root / 'src/recomp/gen_trilogy').glob('recomp_0*.c'))
+        inputs += sorted((root / 'src/recomp/gen_trilogy').glob('recomp_*.h'))
     inputs += list(experiment.glob('*.py')) + [experiment / n for n in ('replay.c','native_contract.inc','native_lifetime_contract.inc','native_header_contract.inc','native_effect_contract.inc','test_pacing.cpp','test_combat_writer.c','test_material.cpp','test_mesh.cpp','test_simple.cpp')]
     inputs += [experiment / n for n in ('test_scene.c','test_scene_assets.cpp','test_bounds.c','test_bounds.S',
                                         'native_submission_contract.inc','native_shader_contract.inc','test_submission.cpp')]

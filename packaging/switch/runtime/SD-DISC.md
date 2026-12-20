@@ -16,3 +16,10 @@ From the ngbrecomp checkout, with DBI FTP running, use
 An interrupted first transfer can be run again: completed files are kept.
 Replace the NRO after the disc install completes. For later versions built
 for this disc layout, transfer only the NRO.
+
+The arcade reads NinjaTrilogy.xbe or NinjaTomoe.xbe from the same disc
+directory as default.xbe. Its board uses the same code in both regions.
+Run tools/pipeline_trilogy.sh once after extracting the disc and before
+linking the native-XDK player or replay. The generated files stay local.
+Run python3 packaging/switch/experiments/native-xdk/test_arcade.py for
+a headless check of both original images, input, sound and return paths.

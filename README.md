@@ -1,6 +1,6 @@
 # Ninja Gaiden Black · Nintendo Switch 版
 
-这是原版 Xbox《忍者龙剑传 Black》的非官方 Switch 移植版，基于 [Ninja Gaiden Black Recompiled](https://github.com/gamboozino/ngbrecomp)。游戏通过 Switch 的 Homebrew Menu 启动。
+这是原版 Xbox《忍者龙剑传 Black》的非官方 Switch 移植版，基于 [Ninja Gaiden Black Recompiled](https://github.com/gamboozino/ngbrecomp)，通过 Switch 的 Homebrew Menu 启动。Switch 适当超频后，主游戏在大多数场景下能以 **720p 60 FPS** 稳定运行。一次实机测试中，开场演示第一段释放忍法时帧率曾短暂降至 58 FPS。
 
 ## 首次安装
 
@@ -19,6 +19,8 @@ SD 卡/
         ├── ngb-startup.nro
         └── disc/
             ├── default.xbe
+            ├── NinjaTrilogy.xbe
+            ├── NinjaTomoe.xbe
             ├── movie/
             └── …
 ```
@@ -32,6 +34,12 @@ SD 卡/
 新开游戏或读档后，推动**右摇杆**即可转动第三人称镜头；按下右摇杆（**R3**）可以切换视角。在主菜单打开 **Recomp Settings → Controls**，可以调整按键、镜头灵敏度，以及第一、第三人称各自的横纵轴反转。喜欢默认用第一人称观察的玩家，可以关闭 **Start in third person**。
 
 暂停时切到 **Exit**，按 **A** 或 **Y** 选择返回游戏、返回主菜单或退出程序。后两项默认选中 **No**。选择 **Yes** 后，**Return to Main Menu** 会回到含 **New Game**、**Load Game** 等选项的主菜单，**Quit Game** 会关闭程序。请先保存想要保留的进度。
+
+### 街机模式
+
+进入 **Arcade Ninja Gaiden** 后，按 **Y** 投币，再按 **A** 开始单人游戏。用方向键或左摇杆移动。按 **+** 暂停，再按 **+** 继续，或在暂停时按 **B** 退出街机并返回本篇。
+
+街机使用原盘里的 `NinjaTrilogy.xbe` 和 `NinjaTomoe.xbe`。如果屏幕提示检查其中一个文件，请从同一张原盘补齐对应文件，放在 `disc/` 下，与 `default.xbe` 同级。
 
 ## 更新与存档
 

@@ -221,13 +221,19 @@ int ngb_files_close_all(void)
     memset(links, 0, sizeof(links));
     return stop_profile();
 }
-FILE *ngb_open_disc_movie(const char *leaf)
+static FILE *open_disc_leaf(const char *folder, const char *leaf)
 {
     if (!leaf || !*leaf || strpbrk(leaf,"/:\\")) return NULL;
     char path[1200];
-    int n=snprintf(path,sizeof(path),"%s%smovie/%s",disc,
-                   disc[0] && disc[strlen(disc)-1]=='/' ? "" : "/",leaf);
+    int n=snprintf(path,sizeof(path),"%s%s%s%s",disc,
+                   disc[0] && disc[strlen(disc)-1]=='/' ? "" : "/",folder,leaf);
     return n>0 && (size_t)n<sizeof(path) ? fopen(path,"rb") : NULL;
+}
+
+FILE *ngb_open_disc_movie(const char *leaf) { return open_disc_leaf("movie/", leaf); }
+FILE *ngb_open_arcade_image(int japanese)
+{
+    return open_disc_leaf("", japanese ? "NinjaTomoe.xbe" : "NinjaTrilogy.xbe");
 }
 
 int ngb_files_init(const char *disc_root, const char *data_root)

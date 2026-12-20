@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "audio_boot.h"
 
+unsigned ngb_arcade_pad(void);
 void ngb_ohci_pad_sample(uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 void ngb_warning_file_read(const char *name, int64_t offset);
 void ngb_pad_flip(void);

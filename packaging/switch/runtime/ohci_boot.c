@@ -275,6 +275,24 @@ void ngb_pad_flip(void)
     replay_frames = replay_frames % 8 + 1;
 }
 
+/* Same single consumer as usb_gamepad_report. No new work in the sampler.
+ * Edges consumed by the arcade must not reach the resumed menu. */
+unsigned ngb_arcade_pad(void)
+{
+    const uint8_t *report = reports[ngb_latest(&pad_samples)];
+    int16_t axes[2];
+    memcpy(axes, report + 12, sizeof axes);
+    unsigned keys = report[2];
+    for (unsigned i = 0; i < 4; i++) if (report[4+i]) keys |= 0x100u << i;
+    if (axes[0] < -16000) keys |= 4;
+    if (axes[0] >  16000) keys |= 8;
+    if (axes[1] < -16000) keys |= 2;
+    if (axes[1] >  16000) keys |= 1;
+    atomic_store(&start_edge, false);
+    atomic_store(&menu_edges, 0);
+    return keys;
+}
+
 void ngb_ohci_pad_sample(uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry)
 {
     uint8_t *pad_report = reports[pad_samples.writer];

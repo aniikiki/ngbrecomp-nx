@@ -49,6 +49,15 @@ def verify_player_calls(binary, symbol_file, intercepted):
         check(entry, 'ngb_reg_' + entry)
         check('ngb_reg_' + entry, 'ngb_d3d_native_entry')
 
+    # Both the options vtable and the cabinet's local call must reach the
+    # new hand-off before either path tears down the running title.
+    check('sub_00174B90', 'ngb_reg_sub_00174B90')
+    check('ngb_reg_sub_00174B90', 'ngb_arcade_options')
+    check('ngb_reg_sub_00174B90', 'ngb_original_00174B90')
+    check('ngb_reg_sub_0017CAF0', 'ngb_reg_sub_0017CC80')
+    check('ngb_reg_sub_0017CC80', 'ngb_arcade_cabinet')
+    check('ngb_reg_sub_0017CC80', 'ngb_original_0017CC80', 2)
+
     # Settings handlers also wrap retail code. Retaining the wrapper's
     # symbol and size alone does not prove its branch still reaches the
     # hand-written implementation (e.g. the cutscene Start handler).

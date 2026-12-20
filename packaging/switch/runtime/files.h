@@ -51,4 +51,5 @@ uint32_t ngb_link_open(const char *name, int ignore_case, uint32_t *handle);
 uint32_t ngb_link_target(uint32_t handle, char target[1024]);
 
 uint32_t ngb_file_directory(uint32_t handle, const char *pattern, int restart, void *buffer, uint32_t length, uint32_t *done);
+FILE *ngb_open_arcade_image(int japanese);
 FILE *ngb_open_disc_movie(const char *leaf);

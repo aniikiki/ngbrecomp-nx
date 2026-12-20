@@ -8,6 +8,7 @@
 #include "direct/output.h"
 #endif
 #include "runtime.h"
+#include "arcade/player.h"
 #include "profile.h"
 #include "menu_gpu.h"
 #include "scanout.h"
@@ -197,6 +198,14 @@ uint64_t ngb_elapsed_ns(void)
 {
     uint64_t origin = atomic_load_explicit(&start_ns, memory_order_relaxed);
     return origin ? now_ns() - origin : 0;
+}
+
+/* The arcade runs synchronously on this worker, without ticking Xbox
+ * devices. Keep the game's frame clock and audio cursors at the hand-off. */
+void ngb_resume_guest_clock(uint64_t suspended_ns)
+{
+    atomic_fetch_add_explicit(&start_ns, suspended_ns, memory_order_relaxed);
+    if (startup_deadline) startup_deadline += suspended_ns;
 }
 
 #ifdef NGB_FAULT_ONLY
