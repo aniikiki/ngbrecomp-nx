@@ -191,9 +191,9 @@ static void render_lit_model(void)
 }
 
 #ifdef NGB_NATIVE_XDK
-int ngb_scene_draw_instance(uint32_t payload, unsigned weight, int enter_scope);
+#include "../../../../src/d3d/scene_recipe.h"
 
-static int render_scene_instance(uint32_t node, int *owns_state) {
+static int render_scene_instance(uint32_t node, int *owns_state, NgbSceneMaterial *material) {
     if (MEM32(node + 4) != 0x001cb260 || g_df || ngb_pending_dpcs) return 0;
     uint32_t instance = MEM32(node);
     if (MEM32(instance + 20)) return 0;
@@ -201,11 +201,177 @@ static int render_scene_instance(uint32_t node, int *owns_state) {
     if (phase > 1 && (int64_t)phase > (int64_t)last + 1) return 0;
     float alpha = MEMF(instance + 16);
     unsigned weight = (alpha > 0 && alpha < 1) ? (unsigned)RECOMP_FP_PC((double)alpha * 255.0) : 255;
-    if (!ngb_scene_draw_instance(instance, weight, !*owns_state)) return 0;
+    if (!ngb_scene_draw_instance(instance, weight, !*owns_state, material)) return 0;
     *owns_state = 1;
     return 1;
 }
 #endif
+
+// A transparency node can name a single part inside a larger model.
+// Find the applicable command list after the prefix callback has run.
+static void sorted_commands(uint32_t commands) {
+    if (commands && MEM32(commands) == UINT32_MAX) {
+        eax = MEM32(commands + 4);
+        model_execute_commands(0x00307be5u);
+        eax = MEM32(commands + 8);
+        if (eax) {
+            ebx = eax;
+            eax = MEM32(ebx + 12);
+            while (eax) {
+                mesh_poll();
+                ebx = eax;
+                eax = MEM32(ebx + 12);
+                if (eax) RECOMP_SPIN(0x00307bf5u);
+            }
+        }
+        mesh_poll();
+        eax = MEM32(commands + 16);
+        edx = MEM32(esp + 40);
+    }
+    if (MEM32(0x977bd4) != esi) {
+        edi = MEM32(0x3d83c8) + 0xde0 + 64;
+        ngb_d3d_model_world(esi);
+        esi += 64;
+        ecx = 0;
+    }
+    while (eax) {
+        mesh_poll();
+        uint32_t index = MEM32(eax);
+        if (index == edx) {
+            ecx = MEM32(eax + 4);
+            edx = MEM32(eax + 8);
+            MEM32(esp + 20) = ecx;
+            if (ebx) {
+                MEM32(ebx + 12) = edx;
+                ecx = MEM32(commands + 8);
+            }
+            eax = MEM32(eax + 12);
+            MEM32(esp + 24) = ebx ? ecx : edx;
+            MEM32(esp + 28) = eax;
+            return;
+        }
+        if ((int32_t)index > (int32_t)edx) break;
+        eax = MEM32(eax + 16);
+    }
+    mesh_poll();
+    if (ebx) {
+        ecx = MEM32(commands + 8);
+        MEM32(esp + 24) = ecx;
+    }
+}
+
+static void draw_sorted_part(void)
+{
+    if (g_df || mesh_next_entry_can_yield()) {
+        unsigned owner = ngb_d3d_model_suspend();
+        sub_00307B80();
+        ngb_d3d_model_resume(owner);
+        esp += 12;
+        return;
+    }
+    RECOMP_ENTRY(0x00307B80u);
+    uint32_t bp = g_seh_ebp;
+    esp -= 16;
+    edx = MEM32(esp + 24);
+    PUSH32(esp, ebx);
+    PUSH32(esp, bp);
+    bp = MEM32(esp + 28);
+    PUSH32(esp, esi);
+    esi = eax;
+    eax = ecx + 0x90 + 32 * edx;
+    ecx = MEM32(0xd21e48);
+    ebx = 0;
+    MEM32(esp + 32) = eax;
+    PUSH32(esp, edi);
+    eax = bp;
+    MEM32(esp + 20) = 0;
+    MEM32(esp + 24) = 0;
+    MEM32(esp + 28) = 0;
+    if ((int32_t)ecx > 1) {
+        edi = MEM32(0xd21e40);
+        if ((int32_t)ecx > (int32_t)edi) {
+            ecx -= edi + 1;
+            MEM32(esp + 16) = ecx;
+            if (ecx) goto done;
+        }
+    }
+    sorted_commands(bp);
+    mesh_poll();
+    edx = MEM32(esp + 44);
+    ecx = MEM32(esp + 36);
+    PUSH32(esp, edx);
+    edx = MEM32(ecx + 4);
+    eax = esp + 24;
+    PUSH32(esp, eax);
+    PUSH32(esp, edx);
+    PUSH32(esp, 0x00307c61u);
+    if (!ngb_native_mesh_enabled || !ngb_direct_mesh()) {
+        unsigned owner = ngb_d3d_model_suspend();
+        sub_0030BCA0();
+        ngb_d3d_model_resume(owner);
+    }
+    esp += 12;
+    if (bp && MEM32(bp) == UINT32_MAX) {
+        eax = MEM32(bp + 12);
+        model_execute_commands(0x00307c76u);
+        if (ebx) MEM32(ebx + 12) = 0;
+    }
+done:
+    POP32(esp, edi);
+    POP32(esp, esi);
+    POP32(esp, bp);
+    POP32(esp, ebx);
+    esp += 32;
+}
+
+static void render_sorted_part(void)
+{
+    RECOMP_ENTRY(0x001CB3B0u);
+    PUSH32(esp, edi);
+    edi = MEM32(esp + 8);
+    eax = MEM32(edi);
+    if (!eax) {
+        edx = MEM32(edi + 12);
+        ecx = MEM32(edi + 4);
+        eax = MEM32(edi + 8);
+        PUSH32(esp, edx);
+        edx = MEM32(ecx + 20);
+        PUSH32(esp, eax);
+        eax = MEM32(ecx);
+        ecx = MEM32(ecx + 8);
+        PUSH32(esp, edx);
+        PUSH32(esp, 0x001cb411u);
+        draw_sorted_part();
+    } else if (!--eax) {
+        PUSH32(esp, esi);
+        esi = MEM32(edi + 4);
+        unsigned owner = ngb_d3d_model_suspend();
+        eax = esi + 0x2c;
+        PUSH32(esp, eax);
+        PUSH32(esp, 0x001cb3ccu);
+        sub_00308130();
+        eax = MEM32(esi + 60);
+        esp += 4;
+        if (eax) {
+            PUSH32(esp, 0x001cb3dbu);
+            sub_0030B020();
+        }
+        ngb_d3d_model_resume(owner);
+        ecx = MEM32(esi + 36);
+        edx = MEM32(edi + 8);
+        eax = MEM32(esi + 24);
+        PUSH32(esp, ecx);
+        ecx = MEM32(esi + 20);
+        PUSH32(esp, edx);
+        PUSH32(esp, eax);
+        eax = MEM32(esi + 28);
+        PUSH32(esp, 0x001cb3f2u);
+        draw_sorted_part();
+        POP32(esp, esi);
+    }
+    POP32(esp, edi);
+    esp += 4;
+}
 
 /* Consume successive child links on the game stack. The return frames stay
  * visible to the scheduler. After every draw, reread the sibling link so a
@@ -213,6 +379,10 @@ static int render_scene_instance(uint32_t node, int *owns_state) {
 static void render_list_walk(int *owns_state)
 {
     unsigned depth = 0;
+#ifdef NGB_NATIVE_XDK
+    NgbSceneMaterial material;
+    material.stages = NGB_SCENE_NO_MATERIAL;
+#endif
     RECOMP_ENTRY(0x00308D50u);
     PUSH32(esp, esi);
     esi = MEM32(esp + 8);
@@ -221,7 +391,7 @@ static void render_list_walk(int *owns_state)
             mesh_poll();
             eax = MEM32(esi + 12);
 #ifdef NGB_NATIVE_XDK
-            if (!eax && render_scene_instance(esi, owns_state)) {
+            if (!eax && render_scene_instance(esi, owns_state, &material)) {
                 esi = MEM32(esi + 16);
                 continue;
             }
@@ -238,18 +408,22 @@ static void render_list_walk(int *owns_state)
         if (!depth) return;
         --depth;
 #ifdef NGB_NATIVE_XDK
-        if (render_scene_instance(esi, owns_state)) {
+        if (render_scene_instance(esi, owns_state, &material)) {
             esi = MEM32(esi + 16);
             esp += 4;
             continue;
         }
+        // The next callback can change the guest's material registers, even
+        // when it draws nothing. Only successive native instances share them.
+        if (material.stages != NGB_SCENE_NO_MATERIAL) ngb_scene_flush_quads();
+        material.stages = NGB_SCENE_NO_MATERIAL;
 #endif
         ecx = MEM32(esi);
         uint32_t before = esp;
         PUSH32(esp, ecx);
         uint32_t target = MEM32(esi + 4);
         PUSH32(esp, 0x00308D6Fu);
-        int model = target == 0x001CB260u || target == 0x001CB510u;
+        int model = target == 0x001CB260u || target == 0x001CB510u || target == 0x001CB3B0u;
         int line = target == 0x00318410u;
         if ((model || line) && !g_df && RECOMP_ICALL_IS_CODE(target) &&
             (model || line_can_prepare(ecx))) {
@@ -263,6 +437,7 @@ static void render_list_walk(int *owns_state)
                 *owns_state = 1;
             }
             if (target == 0x001CB510u) render_lit_model();
+            else if (target == 0x001CB3B0u) render_sorted_part();
             else if (model) render_model();
             else render_prepared_line();
         } else {

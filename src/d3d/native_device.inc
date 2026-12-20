@@ -167,34 +167,50 @@ void NativeDestroy(uint32_t resource) {
     ngb_graphics_guest_call(0x0032d01a, &resource, 1);
 }
 
+// The contiguous allocator only publishes a fast page when its bank and
+// backing pointer match RAM. Keep the target check and both dirty marks.
+static inline uint32_t* NativeBindingHeader(uint32_t va) {
+    const uint32_t physical = va - 0x80000000u;
+    if (__builtin_expect((physical & 0xf8000003u) == 0 &&
+                         (physical & 4095u) + 12 <= ngb_fast_page_bytes[va >> 12], 1)) {
+        const unsigned page = physical >> 12;
+        if (!ngb_scene_active || ngb_target_pages[page]) return nullptr;
+        ngb_vertex_dirty[page] = ngb_texture_dirty[page] = 1;
+        return reinterpret_cast<uint32_t*>(ngb_fast_ram + physical);
+    }
+    return kernel::WritableBindingHeader(va);
+}
+
 void NativeBind(uint32_t old_resource, uint32_t resource) {
     if (resource == old_resource) return;
     MarkDrawState(Groups::HeaderWrite(old_resource) | Groups::HeaderWrite(resource));
     if (resource) {
         NativeResourceTrace(resource, 1);
-        uint32_t common = R32(resource);
-        if (!(common & 0x780000) && (common & 0x70000) == 0x50000 && R32(resource + 20))
+        auto* header = NativeBindingHeader(resource);
+        uint32_t common = header ? header[0] : R32(resource);
+        if (!(common & 0x780000) && (common & 0x70000) == 0x50000 && R32(resource + 20)) {
             NativeBind(0, R32(resource + 20));
-        W32(resource, R32(resource) + 0x80000);
+            header = nullptr;
+        }
+        if (header) header[0] = common + 0x80000;
+        else W32(resource, R32(resource) + 0x80000);
     }
     if (old_resource) {
         NativeResourceTrace(old_resource, 2);
         // The fence and internal reference count are fields of one resource
         // header. A writable mapping keeps the runtime's page tracking intact.
-        const auto* span = (old_resource & 3) ? nullptr :
-            static_cast<const uint32_t*>(kernel::ReadPage(old_resource, 12));
-        uint32_t common = span ? span[0] : R32(old_resource);
+        auto* header = NativeBindingHeader(old_resource);
+        uint32_t common = header ? header[0] : R32(old_resource);
         if (!(common & 0x780000)) ngb_stop("native binding imbalance", old_resource);
         if ((common & 0x780000) == 0x80000 && (common & 0x70000) == 0x50000) {
             if (uint32_t parent = R32(old_resource + 20)) {
                 NativeBind(parent, 0);
                 // Releasing the parent can execute the guest allocator.
-                span = nullptr;
+                header = nullptr;
             }
         }
         uint32_t fence = R32(kNativeDevice + 0x2c);
-        if (span) {
-            auto* header = static_cast<uint32_t*>(HostPtr(old_resource, 12));
+        if (header) {
             header[2] = fence;
             common -= 0x80000;
             header[0] = common;
@@ -305,7 +321,7 @@ void NativeCreate(uint32_t params, uint32_t out) {
     std::fprintf(stderr, "[NATIVE-XDK] created %ux%u, original D3D bodies disabled\n", width, height);
 }
 
-void NativeFlush();
+inline void NativeFlush();
 
 uint32_t NativeLight(uint32_t index) {
     uint32_t count = R32(kNativeDevice + 0x7a8);
@@ -326,10 +342,10 @@ uint32_t NativeLight(uint32_t index) {
     return native_lights + index * 0x90;
 }
 
-void NativeSetLightAt(uint32_t light, uint32_t source) {
-    auto* words = static_cast<uint32_t*>(HostPtr(light, 0x90));
-    const auto* input = static_cast<const uint8_t*>(HostPtr(source, 104));
-    std::memmove(words, input, 104);
+template<bool Disjoint>
+static inline void WriteLight(uint32_t* words, const uint8_t* input) {
+    if constexpr (Disjoint) std::memcpy(words, input, 104);
+    else std::memmove(words, input, 104);
     words[0x68 / 4] |= 3;
     for (unsigned i = 0; i < 3; ++i) {
         uint32_t direction;
@@ -337,10 +353,16 @@ void NativeSetLightAt(uint32_t light, uint32_t source) {
         words[0x6c / 4 + i] = direction ^ 0x80000000u;
     }
     uint32_t slot = words[0x8c / 4];
-    if (slot < 8 && std::memcmp(g_state.lights[slot].data(), words, 104)) {
+    if (slot < 8 && !gpu::SameRecord<104>(g_state.lights[slot].data(), words)) {
         std::memcpy(g_state.lights[slot].data(), words, 104);
-        ++g_state.lights_revision;
+        MarkLightWrite(slot);
     }
+}
+
+void NativeSetLightAt(uint32_t light, uint32_t source) {
+    auto* words = static_cast<uint32_t*>(HostPtr(light, 0x90));
+    const auto* input = static_cast<const uint8_t*>(HostPtr(source, 104));
+    WriteLight<false>(words, input);
 }
 
 void NativeSetLight(uint32_t index, uint32_t source) {
@@ -369,7 +391,7 @@ void NativeLightEnableAt(uint32_t index, uint32_t light, bool enabled) {
         MarkDrawState(Groups::LightsAndOffset);
         g_state.light_enable |= 1u << slot;
         std::memcpy(g_state.lights[slot].data(), words, 104);
-        ++g_state.lights_revision;
+        MarkLightWrite(slot);
     } else {
         control &= ~(3u << (slot * 2)); W32(kNativeDevice + 0x7ac + slot * 4, 0);
         MarkDrawState(Groups::LightsAndOffset);
@@ -535,10 +557,8 @@ void NativeMethod(uint32_t method, uint32_t value) {
     }
 }
 
-void NativeFlush() {
-    if (!native_push || native_flushing) return;
-    uint32_t put = R32(kNativeDevice);
-    if (put == native_read) return;
+// Only enter the decoder when the title has appended more commands.
+[[gnu::noinline]] static void NativeDecodePending(uint32_t put) {
     native_mesh_coherent = false;
     NativeDiagScope diag(ND_INLINE);
     native_flushing = true;
@@ -557,6 +577,12 @@ void NativeFlush() {
         }
     }
     native_flushing = false;
+}
+
+inline void NativeFlush() {
+    if (!native_push || native_flushing) return;
+    uint32_t put = R32(kNativeDevice);
+    if (put != native_read) [[unlikely]] NativeDecodePending(put);
 }
 
 void NativePoll() {

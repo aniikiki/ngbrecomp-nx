@@ -4,8 +4,21 @@ void ngb_d3d_model_scope(int enter);
 void ngb_d3d_model_world(uint32_t matrix);
 
 #ifdef NGB_NATIVE_XDK
+void ngb_scene_flush_quads(void);
 unsigned ngb_scene_draw_parts(uint32_t model, unsigned first, int pass, uint32_t opacity, unsigned weight);
 #endif
+
+static void model_execute_commands(uint32_t ret)
+{
+#ifdef NGB_NATIVE_XDK
+    ngb_scene_flush_quads();
+    if (particle_default_list(ret)) return;
+#endif
+    unsigned owner = ngb_d3d_model_suspend();
+    PUSH32(esp, ret);
+    sub_0030C1A0();
+    ngb_d3d_model_resume(owner);
+}
 
 static int model_body(int filtered, int list_owns_state)
 {
@@ -31,9 +44,7 @@ static int model_body(int filtered, int list_owns_state)
         }
         if (edx && MEM32(edx) == 0xffffffffu) {
             eax = MEM32(edx + 4);
-            unsigned owner = ngb_d3d_model_suspend();
-            PUSH32(esp, filtered ? 0x00307A82u : 0x00307922u); sub_0030C1A0();
-            ngb_d3d_model_resume(owner);
+            model_execute_commands(filtered ? 0x00307A82u : 0x00307922u);
             ecx = MEM32(esp + 0x28); eax = MEM32(ecx + 8);
             if (eax) {
                 ebx = eax; eax = MEM32(ebx + 12);
@@ -47,6 +58,11 @@ static int model_body(int filtered, int list_owns_state)
         uint32_t model = MEM32(esp + 0x24);
         edi = model + 0x94; esi = 0;
         unsigned count = MEM32(model + 8);
+        // The filtered routine leaves the model and its live part count
+        // in EAX and ECX, including the empty-model path. An ordered caller
+        // can immediately pass them to the next callback.
+        eax = filtered ? model : 0;
+        ecx = count;
         while (esi < count) {
 #ifdef NGB_NATIVE_XDK
             if (list_owns_state && !bp && !ebx && !ngb_pending_dpcs) {
@@ -62,6 +78,7 @@ static int model_body(int filtered, int list_owns_state)
                     MEM32(esp + 0x14) = MEM32(esp + 0x18) = MEM32(esp + 0x1c) = 0;
                     mesh_poll();
                     edx = MEM32(esp + 0x28); model = MEM32(esp + 0x24); count = MEM32(model + 8);
+                    if (filtered) { eax = model; ecx = count; }
                     continue;
                 }
             }
@@ -98,6 +115,8 @@ static int model_body(int filtered, int list_owns_state)
                 if (!filtered && !empty_commands) mesh_poll();
                 uint32_t opacity = MEM32(esp + (filtered ? 0x30 : 0x2c));
                 uint32_t commands = esp + 0x14, material = MEM32(edi);
+                if (filtered) { eax = opacity; ecx = commands; edx = material; }
+                else { eax = commands; ecx = material; edx = opacity; }
                 PUSH32(esp, opacity); PUSH32(esp, commands); PUSH32(esp, material);
                 PUSH32(esp, filtered ? 0x00307B42u : 0x003079CCu);
                 if (!ngb_direct_mesh()) {
@@ -106,15 +125,15 @@ static int model_body(int filtered, int list_owns_state)
                 esp += 12; edx = MEM32(esp + 0x28);
             }
             model = MEM32(esp + 0x24); count = MEM32(model + 8);
+            if (filtered) { eax = model; ecx = count; }
             edi += 32; ++esi;
         }
+        if (!filtered) eax = 0;
         POP32(esp, edi);
         if (edx && MEM32(edx) == 0xffffffffu) {
             if (!filtered) mesh_poll();
             eax = MEM32(edx + 12);
-            unsigned owner = ngb_d3d_model_suspend();
-            PUSH32(esp, filtered ? 0x00307B6Eu : 0x003079FAu); sub_0030C1A0();
-            ngb_d3d_model_resume(owner);
+            model_execute_commands(filtered ? 0x00307B6Eu : 0x003079FAu);
             if (ebx) MEM32(ebx + 12) = 0;
         }
     }

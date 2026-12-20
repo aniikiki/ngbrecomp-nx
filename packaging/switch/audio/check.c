@@ -61,4 +61,63 @@ static void movie(const char *path){
     fclose(f);assert(rate && frames==(source*48000+rate-1)/rate && peak>256 && nonzero>frames/10);
     printf("PASS %s: %u Hz -> 48000 Hz, %llu frames, peak %d\n",path,rate,(unsigned long long)frames,peak);
 }
-int main(int argc,char **argv){voices();for(int i=1;i<argc;i++)movie(argv[i]);}
+// Check unrounded stereo sums before clipping. Put three bytes in one
+// page and the rest in the other, so even the first frame can straddle.
+static void mix_boundaries(void) {
+    static const int16_t pcm[] = { INT16_MIN, INT16_MAX, -1, 0, 1, -32767, 247, -2731, -3645, 17273, -779 };
+    static const int levels[][2][2] = {
+        {{65536, 0}, {32767, 32769}}, {{1, 32767}, {128, 77}}, {{65537, 0}, {1, 65536}}
+    };
+    static const double rates[] = {1, 0.4375, 1.625, 67.25};
+    ngb_audio_reset();
+    apu_config[NV_PAPU_VPVADDR/4] = 0x1000;
+    apu_config[NV_PAPU_VPSGEADDR/4] = 0x5800;
+    uint32_t pages[] = {0x7000, 0, 0x9000, 0};
+    memcpy(ram+0x5800, pages, sizeof pages);
+    uint32_t *v = voice_record(64);
+    v[NV_PAVS_VOICE_CUR_PSL_START/4] = 4093;
+    for (unsigned format = 0; format < 3; ++format) {
+        const unsigned channels = format == 1 ? 2 : 1;
+        unsigned fmt = format == 2 ? 2u<<30 : (1u<<30)|(1u<<28)|((channels-1)<<27)|((channels-1)<<16);
+        int16_t samples[256];
+        uint8_t raw[72] = {0};
+        for (unsigned i = 0; i < 256; ++i) samples[i] = pcm[i % (sizeof pcm / sizeof *pcm)];
+        const void *data = samples;
+        unsigned size = sizeof samples;
+        if (format == 2) {
+            raw[1] = 0x80; raw[4] = 0x51; raw[37] = 0x7f; raw[40] = 0xee;
+            adpcm_decode_block(samples, raw, 36, 1);
+            adpcm_decode_block(samples+64, raw+36, 36, 1);
+            data = raw;
+            size = sizeof raw;
+        }
+        memcpy(ram+0x7ffd, data, 3);
+        memcpy(ram+0x9000, (const uint8_t *)data+3, size-3);
+        for (unsigned t = 0; t < 2; ++t) {
+            unsigned flags = t ? fmt|NV_PAVS_VOICE_CFG_FMT_LOOP : fmt;
+            update_gain(64, v, flags, channels);
+            for (unsigned g = 0; g < sizeof levels/sizeof *levels; ++g) {
+                memcpy(mix_params[64].gain, levels[g], sizeof levels[g]);
+                for (unsigned j = 0; j < sizeof rates/sizeof *rates; ++j) {
+                    for (unsigned i = 0; i < 259; ++i) pcm_mix[i][0] = pcm_mix[i][1] = -17;
+                    mix_voice(64, v, flags, 0, 106, 11, 0.75, rates[j], 258, 0);
+                    for (unsigned i = 0; i < 259; ++i) {
+                        unsigned p = (unsigned)(0.75 + rates[j]*i);
+                        if (t && p > 106) p = 11 + (p-107)%96;
+                        for (unsigned ear = 0; ear < 2; ++ear) {
+                            int64_t total = 0;
+                            if (i < 258 && p <= 106)
+                                for (unsigned c = 0; c < channels; ++c)
+                                    total += (int64_t)levels[g][ear][c]*samples[p*channels+c];
+                            assert(pcm_mix[i][ear] == -17 + total/32768);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ngb_audio_reset();
+    puts("PASS 72 mixes, signed gain limits, split pages, loop boundaries and ADPCM block changes");
+}
+
+int main(int argc,char **argv){voices();mix_boundaries();for(int i=1;i<argc;i++)movie(argv[i]);}

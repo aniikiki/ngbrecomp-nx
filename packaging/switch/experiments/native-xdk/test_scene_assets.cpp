@@ -18,6 +18,7 @@ static void word(uint32_t at, uint32_t n) { std::memcpy(ram.data() + at, &n, 4);
 
 int main() {
     constexpr uint32_t model = 256, it = 64, stack = 120;
+    assert(!ngb_scene_recipe(model));
     word(it+4, 15); word(stack+24, model); word(model+8, 3);
     word(model+16, 0x0500);
     for (unsigned i = 0; i < 3; ++i) {
@@ -28,6 +29,10 @@ int main() {
     ngb_d3d_model_loaded(stack, it);
     auto* recipe = ngb_scene_recipe(model);
     assert(recipe && recipe->count == 3 && recipe->header == 0x0500);
+    uint32_t collision = model + 1;
+    while (&SceneSlot(collision) != &SceneSlot(model)) ++collision;
+    assert(!ngb_scene_recipe(collision));
+    assert(ngb_scene_recipe(model) == recipe);
     assert(recipe->parts[1].material == 160 && recipe->priority[0] == 4 && recipe->priority[2] == 5);
     ReleaseSceneArchive(70);
     assert(ngb_scene_recipe(model) == recipe);
@@ -42,4 +47,11 @@ int main() {
     word(model+8, 60000);
     ngb_d3d_model_loaded(stack, it);
     assert(!ngb_scene_recipe(model));
+    word(model+8, 1); word(model+0x94, 1024);
+    word(1024+8, 1); word(1024+16, 2); word(1024+24, 8);
+    ngb_d3d_model_loaded(stack, it);
+    assert(ngb_scene_recipe(model)->particle_quad);
+    word(1024+24, 10);
+    ngb_d3d_model_loaded(stack, it);
+    assert(!ngb_scene_recipe(model)->particle_quad);
 }

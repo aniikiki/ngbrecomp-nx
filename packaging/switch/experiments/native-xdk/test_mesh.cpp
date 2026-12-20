@@ -5,6 +5,9 @@
 #undef main
 #include <cmath>
 #include <bit>
+#include "gpu/shaders.h"
+
+extern "C" void ngb_scene_flush_quads(void);
 
 Xmm xmm1;
 Xmm XMM_ZERO() { return {{0,0,0,0}}; }
@@ -33,12 +36,14 @@ void ngb_direct_mesh_scope(int) {}
 void ngb_d3d_mesh_scope(int) {}
 static unsigned model_depth;
 unsigned ngb_d3d_model_suspend() {
+    ngb_scene_flush_quads();
     unsigned previous = model_depth;
     model_depth = 0;
     native_mesh_coherent = false;
     return previous;
 }
 void ngb_d3d_model_resume(unsigned previous) {
+    ngb_scene_flush_quads();
     model_depth = previous;
     native_mesh_coherent = false;
 }
@@ -57,6 +62,8 @@ struct Event {
 };
 std::vector<Event> events;
 std::vector<gpu::State> draws;
+static bool capture_quad_indices;
+static std::vector<std::array<uint16_t,4>> quad_indices;
 void SyncState() {
     std::memcpy(g_state.rs.data()+92,HostPtr(kRenderState+92*4),(gpu::kRsMax-92)*4);
     for(unsigned s=0;s<4;++s) std::memcpy(g_state.tss[s].data(),HostPtr(kTextureState+s*128),22*4);
@@ -115,7 +122,12 @@ void ngb_d3d_mesh_draw(uint32_t a) {
     if(!MEM32(a+0x1c)) return;
     uint32_t kind=MEM32(a+0x10),data=MEM32(a+0x14);
     if(!kind) draw(0,data,0);
-    else draw(1,MEM32(a+0x18)/2,kind==1?MEM32(data+4)+12:MEM32(MEM32(MEM32(a+4)+0x18)+4)+data);
+    else {
+        const uint32_t index = kind==1 ? MEM32(data+4)+12 : MEM32(MEM32(MEM32(a+4)+0x18)+4)+data;
+        if (capture_quad_indices && MEM32(a+0x18) == 8)
+            std::memcpy(quad_indices.emplace_back().data(), ReadPtr(index, 8), 8);
+        draw(1, MEM32(a+0x18)/2, index);
+    }
 }
 #define ngb_guest_block_poll reference_model_poll
 #include "../../runtime/direct/native_mesh.inc"
@@ -123,7 +135,7 @@ void ngb_d3d_mesh_draw(uint32_t a) {
 uint16_t ngb_fast_page_bytes[1u<<20];
 uint8_t* ngb_fast_ram=memory.data();
 void sub_0030C1A0() {events.push_back({0x30c1a0,eax,0,0});esp+=4;}
-void ngb_d3d_model_scope(int enter) { model_depth += enter ? 1 : -1; }
+void ngb_d3d_model_scope(int enter) { ngb_scene_flush_quads(); model_depth += enter ? 1 : -1; }
 void ngb_d3d_model_world(uint32_t m) {
     MEM32(0x977bd4)=m;
     for(unsigned i=0;i<16;++i) MEM32(kNativeDevice+0xde0+i*4)=MEM32(m+i*4);
@@ -131,6 +143,8 @@ void ngb_d3d_model_world(uint32_t m) {
 }
 #define ngb_guest_block_poll reference_model_poll
 #include "reference_model.inc"
+static void sorted_mesh_call();
+#include "replay_models.inc"
 #undef ngb_guest_block_poll
 #include "../../runtime/direct/native_model.inc"
 
@@ -141,8 +155,88 @@ static uint64_t native_mesh_attempts, native_mesh_batches, material_batches;
 namespace kernel { static uint8_t R8(uint32_t a) { return MEM8(a); } }
 #include "scene_surface.inc"
 
-static void test_scene_surfaces() {
-    constexpr uint32_t m = 0x1200000, vertex = m+0x1400, commands = m+0x1800;
+static uint64_t native_mesh_reused, native_mesh_draws;
+static constexpr bool g_backend = true;
+static bool CombatEffectsEnabled() { return true; }
+static void SyncOwnedState(uint32_t) { SyncState(); }
+static void Draw(unsigned, unsigned, unsigned, const uint8_t* indices, bool, gpu::CombatEffect = gpu::CombatEffect::None,
+                 const std::shared_ptr<const gpu::IndexSnapshot>& = {}, std::span<const gpu::OrderedParticleQuad> quads = {}) {
+    if (quads.empty()) {
+        draws.push_back(g_state);
+        std::memcpy(quad_indices.emplace_back().data(), indices, 8);
+    }
+    for (const auto& q : quads) {
+        q.Apply(g_state);
+        draws.push_back(g_state);
+        quad_indices.push_back(q.indices);
+    }
+}
+#include "scene_queue.inc"
+
+static void test_particle_quad_queue() {
+    constexpr uint32_t base = 0x1200000;
+    for (auto range : ranges) std::memset(HostPtr(range.start, range.size), 0, range.size);
+    g_state = {}; MEM32(kDevicePtr) = kNativeDevice; MEMF(0x41494c) = -1;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t m = base + i*0x200, v = base + 0x500 + i*64, ib = base + 0x600 + i*32;
+        MEM32(m+4) = v; MEM32(m+8) = 1; MEM32(m+16) = i+1; MEM32(m+20) = i ? 12 : ib;
+        MEM32(m+24) = 8; MEM32(m+28) = 1; MEM32(m+0x28) = 1; MEM32(m+0x38) = 0x302; MEM32(m+0x3c) = 1;
+        MEM32(v) = 0x142; MEM32(v+8) = base+0x700+i*64; MEM32(v+16) = 24; MEM32(v+24) = ib;
+        MEM32(ib+4) = base+0x900+i*64; MEM32(m+0x64) = base+0x800+i*64;
+        MEM32(MEM32(v+8)) = MEM32(MEM32(m+0x64)) = 0x80001;
+    }
+    Snapshot initial;
+    auto run = [&](bool queue) {
+        initial.Restore(); draws.clear(); bindings.clear(); quad_indices.clear();
+        native_mesh_coherent = false; MEM32(0xc0611c) = 0;
+        NgbSceneMaterial active{}; active.stages = NGB_SCENE_NO_MATERIAL;
+        unsigned hits = 0;
+        for (unsigned i = 0; i < 96; ++i) {
+            unsigned slot = i % 2, weight = 32+i;
+            uint32_t m = base+slot*0x200, pose = base+0xc00+64*(i%8);
+            MEMF(pose+48) = float(i);
+            uint16_t indices[] = {0,1,2,uint16_t(i%3 ? 3 : 2)};
+            std::memcpy(HostPtr(base+0x90c+slot*64, 8), indices, 8);
+            if (i == 43) {
+                ngb_d3d_model_resume(ngb_d3d_model_suspend());
+                MEM32(0x9779a8) ^= 4;
+            }
+            if (i == 24 || i == 30) {
+                MEM32(m+0x64) = base + (i == 24 ? 0xa00 : 0x800);
+                MEM32(MEM32(m+0x64)) = 0x80001;
+            }
+            if (i == 72) MEM32(MEM32(0x3d93b0)) = 0x80000; // last binding owns the resource
+            if (i == 73) MEM32(base+0x740) = 0x80001;
+            MEM32(m+0x2c) = i == 61; // one writable-depth surface
+            MEM32(0xc0611c) = i == 78 ? 4 : 0;
+            float alpha = i == 52 ? 1.f : float(weight)/255;
+            if (queue && SceneQueueQuad(m, pose, alpha, weight, active)) {
+                if (i == 43 || i == 52 || i == 61 || i == 72 || i == 78) std::abort();
+                ++hits;
+            } else {
+                ngb_scene_flush_quads();
+                ngb_d3d_model_world(pose);
+                SceneDrawSurface(m, alpha, weight, 1, m+0x60, &active);
+            }
+            native_mesh_coherent = true;
+        }
+        ngb_scene_flush_quads();
+        if (queue && hits < 80) std::abort();
+        SyncState(); return Snapshot();
+    };
+    capture_quad_indices = true;
+    auto expected = run(false);
+    auto states = draws; auto indices = quad_indices; auto binds = bindings;
+    auto actual = run(true);
+    if (draws.size() != 96 || indices != quad_indices || binds != bindings || actual.bytes != expected.bytes ||
+        std::memcmp(&actual.state, &expected.state, sizeof(gpu::State)) ||
+        std::memcmp(states.data(), draws.data(), draws.size()*sizeof(gpu::State))) std::abort();
+    capture_quad_indices = false;
+    std::puts("PASS: 96 ordered quads, live indices, poses, resource binds, scheduler and material boundaries");
+}
+
+static void test_scene_surfaces(uint32_t m) {
+    constexpr uint32_t vertex = 0x1201400, commands = 0x1201800;
     constexpr uint32_t vb = 0x1203000, texture = 0x1204000;
     unsigned compared = 0, declined = 0;
     for (unsigned stages = 0; stages <= 4; ++stages) for (unsigned lit : {0u, 1u})
@@ -162,7 +256,10 @@ static void test_scene_surfaces() {
         for (unsigned i=0; i<stages; ++i) MEM32(tex+i*64+4) = texture;
         esp = 0x3000000;
         PUSH32(esp, std::bit_cast<uint32_t>(alpha)); PUSH32(esp, commands); PUSH32(esp,m); PUSH32(esp,0);
-        if (!SceneSimpleSurface(m, alpha, stages, tex)) { ++declined; continue; }
+        unsigned actual_stages, actual_tex;
+        bool accepted = SceneSimpleSurface(m, alpha, actual_stages, actual_tex);
+        if (actual_stages != stages || actual_tex != tex) std::abort();
+        if (!accepted) { ++declined; continue; }
         Snapshot before;
         sub_0030BCA0(); SyncState(); Snapshot reference;
         auto reference_draws = draws; auto reference_bindings = bindings;
@@ -177,19 +274,22 @@ static void test_scene_surfaces() {
         ++compared;
     }
     // A callback or final resource release requires the original call frame.
+    unsigned used, source;
+    MEM32(m+8) = 1; MEM32(m+0x20) = 0;
     MEM8(m+0x50) = 1;
-    if (SceneSimpleSurface(m,1,1,m+0x60)) std::abort();
+    if (SceneSimpleSurface(m,1,used,source)) std::abort();
     MEM8(m+0x50) = 0; MEM32(0x3d93b0) = texture; MEM32(texture) = 0x80000;
-    if (SceneSimpleSurface(m,1,1,m+0x60)) std::abort();
+    if (SceneSimpleSurface(m,1,used,source)) std::abort();
     MEM32(0x3d93b0) = 0;
     for (unsigned i = 0; i < 2; ++i) {
         MEM32(kNativeDevice + 0xf88 + 4*i) = texture;
         MEM32(m + 0x64 + 64*i) = 0;
     }
+    MEM32(m+8) = 2;
     MEM32(texture) = 0x100000;  // Only the two stage bindings own this texture.
-    if (SceneSimpleSurface(m,1,2,m+0x60)) std::abort();
+    if (SceneSimpleSurface(m,1,used,source)) std::abort();
     MEM32(texture) = 0x150001; MEM32(texture+20) = vb;
-    if (SceneSimpleSurface(m,1,2,m+0x60)) std::abort();
+    if (SceneSimpleSurface(m,1,used,source)) std::abort();
     if (compared != 96 || declined != 4) std::abort();
     std::printf("PASS: %u native scene surfaces match Xbox draw states, resource bindings and writes\n", compared);
 }
@@ -213,6 +313,66 @@ static void test_texture_stage_poll() {
         observe_poll = nullptr;
     }
     ngb_pending_dpcs = 0;
+}
+
+// Reuse state across different meshes, then edit the active material in place,
+// switch stage layouts and return from a guest state change. Compare every draw
+// and resource bind with the ordinary surface path, as well as the final banks.
+static void test_ordered_surface_material(unsigned variant = 0) {
+    constexpr uint32_t base = 0x1200000;
+    for (auto r : ranges) std::memset(HostPtr(r.start, r.size), 0, r.size);
+    g_state = {}; MEM32(kDevicePtr) = kNativeDevice;
+    MEMF(0x4148c8) = 1; MEMF(0x41494c) = -1;
+    for (unsigned mesh = 0; mesh < 2; ++mesh) {
+        uint32_t m = base + mesh * 0x400, vertex = base + 0x1000 + mesh * 0x100;
+        uint32_t buffer = base + 0x1400 + mesh * 0x100;
+        MEM32(m + 4) = vertex; MEM32(vertex) = 0x142; MEM32(vertex + 8) = buffer;
+        MEM32(vertex + 16) = 24; MEM32(buffer) = 0x80001;
+        MEM32(m + 16) = 1; MEM32(m + 20) = vertex + 0x80;
+        MEM32(vertex + 0x84) = buffer; MEM32(m + 24) = 8; MEM32(m + 28) = 1;
+    }
+    Snapshot before;
+    auto run = [&](NgbSceneMaterial* active) {
+        before.Restore(); draws.clear(); events.clear(); native_mesh_coherent = false;
+        for (unsigned i = 0; i < 84; ++i) {
+            uint32_t m = base + (i % 2) * 0x400;
+            bool lit = variant ? ((i / variant) % 4 != 1) : i % 21 == 20;
+            if (variant && lit) {
+                for (unsigned lane=0;lane<17;++lane)
+                    MEMF(m+0x60+4*lane) = float((i / (1+lane%3) + lane + variant) % 39) / 41.f;
+                for(unsigned lane=17;lane<20;++lane)
+                    MEM32(m+0x60+4*lane) = (i/variant+lane)%9;
+            }
+            unsigned stages = variant ? ((variant + i / 9) % 5) : i < 24 ? 1 : (i / 6) % 5;
+            uint32_t tex = m + 0x60 + (lit ? 0x50 : 0);
+            MEM32(m + 8) = stages; MEM32(m + 0x20) = lit; MEM32(m + 0x24) = 1;
+            MEM32(0x44b3c0) = (i / 7) % 2;
+            MEM32(m + 0x28) = (i / 9) % 2; MEM32(m + 0x38) = (i / 5) % 2 ? 1 : 0x302;
+            for (unsigned j = 0; j < stages; ++j) {
+                uint32_t t = tex + j * 64, handle = base + 0x1800 + ((i + j) % 2) * 32;
+                MEM32(handle) = 0x80001; MEM32(t + 4) = handle;
+                MEM32(t + 0x10) = 2 + (i / 11) % 2; MEM32(t + 0x20) = 4;
+                MEM32(t + 0x3c) = (i / 13) % 2;
+            }
+            if (i == 18 || i == 63) {
+                native_mesh_coherent = false;
+                MEM32(0x9777bc) ^= 1; MEM32(0x9779a8) ^= 2;
+            }
+            unsigned weight = stages == 4 || i % 7 == 6 ? 255 : 32 + 2 * i;
+            SceneDrawSurface(m, float(weight) / 255.f, weight, stages, tex, active);
+            native_mesh_coherent = true;
+        }
+        SyncState(); return Snapshot();
+    };
+    auto expected = run(nullptr);
+    auto original_draws = draws; auto original_bindings = bindings; auto original_events = events;
+    NgbSceneMaterial active{}; active.stages = NGB_SCENE_NO_MATERIAL;
+    auto actual = run(&active);
+    if (draws.size() != 84 || std::memcmp(draws.data(), original_draws.data(), draws.size() * sizeof(gpu::State)) ||
+        bindings != original_bindings || events != original_events || actual.bytes != expected.bytes ||
+        std::memcmp(&actual.state, &expected.state, sizeof(gpu::State))) std::abort();
+    native_mesh_coherent = false;
+    std::puts("PASS: ordered material reuse across 84 draws with different geometry, texture, fade and ownership");
 }
 
 static void test_mesh_callback() {
@@ -247,10 +407,14 @@ static void test_mesh_callback() {
 }
 
 int main() {
-    test_scene_surfaces();
+    test_scene_surfaces(0x1200000);
+    test_scene_surfaces(0x1200fe0); // The material and its callback byte straddle two pages.
+    for (unsigned variant = 0; variant <= 32; ++variant) test_ordered_surface_material(variant);
+    test_particle_quad_queue();
     test_mesh_callback();
     test_model_lights();
     test_render_list();
+    test_list_material_boundary();
     test_deep_render_list();
     test_model_polls();
     test_texture_stage_poll();
@@ -308,6 +472,8 @@ int main() {
             size_t offset=0;for(auto r:ranges){for(unsigned j=0;j<r.size;++j)if(actual.bytes[offset+j]!=expected.bytes[offset+j]){std::fprintf(stderr,"memory %x actual %u expected %u\n",r.start+j,actual.bytes[offset+j],expected.bytes[offset+j]);goto found;}offset+=r.size;}found:;
             return 1;
         }
+        before.Restore();
+        test_sorted_part(test, mat, alpha);
         // Model traversal: multiple meshes, pass filtering, temporary callback
         // list linking, world transforms and both early-out LOD branches.
         for(unsigned filtered=0;filtered<2;++filtered) {
@@ -341,6 +507,45 @@ int main() {
                 return 1;
             }
         }
+        // Cover empty models, individual parts and all pass masks.
+        for(unsigned filtered=0;filtered<2;++filtered) {
+            constexpr uint32_t model=mat+0x1100,matrix=mat+0x1400,descriptor=mat+0x1500;
+            MEM32(model+8)=(test/3)%4;MEM32(model+0x94)=MEM32(model+0xb4)=MEM32(model+0xd4)=mat;
+            MEM8(model+0x91)=0;MEM8(model+0xb1)=1;MEM8(model+0xd1)=0;
+            for(unsigned j=0;j<16;++j) MEMF(matrix+j*4)=float(j+test%17);
+            MEM32(0xd21e48)=test%9==0?4:1;MEM32(0xd21e40)=test%2?3:1;
+            MEM32(descriptor)=0xffffffff;MEM32(descriptor+4)=lists;MEM32(descriptor+12)=lists+32;
+            MEM32(descriptor+8)=lists+64;MEM32(descriptor+16)=descriptor+32;
+            MEM32(descriptor+32)=1;MEM32(descriptor+36)=lists;MEM32(descriptor+40)=lists+32;
+            MEM32(descriptor+44)=lists+64;MEM32(descriptor+48)=0;
+            // Keep the transient joined lists acyclic.
+            MEM32(lists+76)=0;
+            esp=0x3000000;ebx=0xaaaa;esi=0xbbbb;edi=0xcccc;eax=matrix;
+            PUSH32(esp,0);MEMF(esp)=alpha;
+            if(filtered) PUSH32(esp,test%2);
+            PUSH32(esp,test%3?descriptor:0);PUSH32(esp,model);PUSH32(esp,0);
+            uint32_t start=esp;
+            Snapshot input;bindings.clear();events.clear();draws.clear();
+            ecx=test+0x12121212;edx=0xccccdddd;
+            if(filtered) replay_00307A10();else replay_003078B0();
+            uint32_t ra=eax,rc=ecx,rd=edx;
+            SyncState();Snapshot want;auto wb=bindings;auto we=events;auto wd=draws;
+            input.Restore();esp=start;ebx=0xaaaa;esi=0xbbbb;edi=0xcccc;eax=matrix;
+            bindings.clear();events.clear();draws.clear();
+            ecx=test+0x12121212;edx=0xccccdddd;
+            if(filtered)ngb_direct_model_filtered();else ngb_direct_model();
+            if(ra!=eax||rc!=ecx||rd!=edx){
+                std::fprintf(stderr,"returned registers %u filtered=%u parts=%u ref=%x/%x/%x got=%x/%x/%x\n",test,filtered,(test/3)%4,ra,rc,rd,eax,ecx,edx);
+                return 1;
+            }
+            SyncState();Snapshot got;
+            bool equal=want.bytes==got.bytes&&bindings==wb&&events==we&&draws.size()==wd.size();
+            for(unsigned j=0;j<draws.size()&&j<wd.size();++j)equal &= !std::memcmp(&draws[j],&wd[j],sizeof(gpu::State));
+            if(!equal||esp!=start+4||ebx!=0xaaaa||esi!=0xbbbb||edi!=0xcccc){
+                std::fprintf(stderr,"FAIL model %u filtered %u memory=%d bindings=%d events=%d draws=%zu/%zu stack=%x/%x\n",test,filtered,got.bytes!=want.bytes,bindings!=wb,events!=we,draws.size(),wd.size(),esp,start+4);
+                return 1;
+            }
+        }
     }
-    std::puts("PASS: 12000 mesh + 24000 model comparisons: alpha, callbacks, state, resources, draw order and preserved registers");
+    std::puts("PASS: 24000 model returns + 12000 sorted parts + 12000 mesh + 24000 model comparisons: alpha, callbacks, state, resources, draw order and preserved registers");
 }

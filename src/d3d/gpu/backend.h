@@ -8,6 +8,7 @@
 
 #include "gpu/state.h"
 #include "gpu/prepared.h"
+#include "gpu/equal_bytes.h"
 #include "gpu/vertex.h"
 
 namespace gpu {
@@ -61,6 +62,26 @@ struct BillboardInstance {
     void Apply(State& s) const {
         s.transforms[256] = world;
         s.rs[kRsTextureFactor] = factor;
+    }
+};
+
+struct ParticleQuadRun {
+    State::Stream stream;
+    uint32_t texture, count, slot;
+    std::array<uint16_t, 4> indices;
+};
+
+// Inputs that may differ between successive quads of one ordered material.
+struct OrderedParticleQuad {
+    BillboardInstance instance;
+    State::Stream stream;
+    uint32_t texture;
+    std::array<uint16_t, 4> indices;
+
+    void Apply(State& s) const {
+        instance.Apply(s);
+        s.streams[0] = stream;
+        s.textures[0] = texture;
     }
 };
 
@@ -140,6 +161,19 @@ public:
     virtual void DrawSnapshot(const State& s, uint32_t prim, uint32_t start,
                               const std::shared_ptr<const IndexSnapshot>& indices, PreparedState, CombatEffect effect) {
         Draw(s, prim, start, indices->count(), indices->data(), &indices->bounds, effect);
+    }
+    // Runs share drawing state and retain their original transparency order.
+    // Returning false leaves the state and the entire range available for ordinary draws.
+    virtual bool DrawParticleQuads(State&, std::span<const ParticleQuadRun>,
+                                   std::span<const BillboardInstance>) { return false; }
+    // The producer owns the common state throughout this call. The change mask
+    // covers the whole span, and the last quad leaves its inputs in s.
+    virtual void RecordOrderedQuads(State& s, std::span<const OrderedParticleQuad> quads, PreparedState changes) {
+        for (const auto& q : quads) {
+            q.Apply(s);
+            DrawPrepared(s, 6, 0, 4, reinterpret_cast<const uint8_t*>(q.indices.data()), changes, CombatEffect::None);
+            if (changes.revision) ++changes.revision;
+        }
     }
 #endif
 private:

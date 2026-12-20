@@ -1,8 +1,26 @@
-"""Attach the high-level instance collector to the two retained PGO producers."""
+"""Install native instance collection and bounds transforms in the retained PGO code."""
 from pathlib import Path
 import hashlib
 import json
 import subprocess
+
+
+def prepare_bounds(source, runtime):
+    start = source.index('ngb_reg_sub_001CB730:\n')
+    end = source.index('\t.size\tngb_reg_sub_001CB730,', start)
+    body = source[start:end]
+    # The fast path shares the live register allocation on both sides of its jump.
+    assert hashlib.sha256(body.encode()).hexdigest() == '2dd362ea3785cb5a0713b2750c20003070e87d858196bdf323ff91eb217d175f'
+    entry = '.L15468:\n\tand\tw0, w0, 2147483647\n'
+    resume = '.L15508:\n\tand\tx0, x0, 2147483647\n'
+    assert body.count(entry) == body.count(resume) == 1
+    fast = (runtime / 'scene_bounds.S').read_text()
+    body = body.replace(entry, '.L15468:\n' + fast + '\n\tand\tw0, w0, 2147483647\n')
+    for name, calls in [('sin', 1), ('cos', 2)]:
+        call = '\tbl\t' + name + '\n'
+        assert body.count(call) == calls
+        body = body.replace(call, '\tbl\tngb_scene_view_' + name + '\n')
+    return source[:start] + body + source[end:]
 
 
 def install(root, out, retained):
@@ -55,10 +73,15 @@ def install(root, out, retained):
 1:  add sp,sp,96
 """
         source = source[:start] + body.replace(anchor, first + '\n' + bridge + rest) + source[end:]
+    from guest_cpu import prepare_lookups
+    source = prepare_lookups(source, root / 'packaging/switch/runtime/direct')
+    source = prepare_bounds(source, root / 'packaging/switch/runtime/direct')
     dest = out / (name + '.scene.s')
     dest.write_text(source)
     obj = out / (name + '.o')
     subprocess.run(['/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc', '-c', dest, '-o', obj], check=True)
     (out / 'scene-guest.json').write_text(json.dumps({
         'baseline_sha256': digest(reference), 'candidate_sha256': digest(obj),
-        'producer_entries': ['001CA870', '001CACA0']}, indent=2) + '\n')
+        'lookup_entries': ['001CC4D0', '001CBED0', '001CC7E0'],
+        'midpoint_entry': '001D9D20',
+        'producer_entries': ['001CA870', '001CACA0'], 'bounds_entry': '001CB730'}, indent=2) + '\n')

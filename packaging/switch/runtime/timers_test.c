@@ -10,6 +10,17 @@ static void fire(uint32_t address, uint32_t dpc, int periodic)
     ++calls;
     if (cancel_in_callback) { CHECK(periodic); CHECK(ngb_timer_cancel(address) == 1); }
 }
+static unsigned order[4], visited;
+static void change_timers(uint32_t address, uint32_t dpc, int periodic)
+{
+    CHECK(visited < 4 && !periodic && dpc == address);
+    order[visited++] = address;
+    if (address == 2) {
+        CHECK(ngb_timer_cancel(3) == 1);
+        CHECK(ngb_timer_arm(1, 0, 0, 0, 1) == 0);
+        CHECK(ngb_timer_arm(32, 0, 0, 0, 32) == 0);
+    }
+}
 int main(void)
 {
     ngb_timers_reset();
@@ -35,5 +46,17 @@ int main(void)
     ngb_timers_reset();
     for (unsigned i = 1; i <= 32; ++i) CHECK(ngb_timer_initialize(i) == 0);
     CHECK(ngb_timer_initialize(33) == -1);
+    CHECK(ngb_timer_arm(3, 0, 0, 0, 3) == 0);
+    CHECK(ngb_timer_arm(2, 0, 0, 0, 2) == 0);
+    CHECK(ngb_timer_arm(4, 0, 0, 0, 4) == 0);
+    CHECK(ngb_timer_initialize(4) == 0);
+    ngb_timers_poll(0, change_timers);
+    CHECK(visited == 2 && order[0] == 2 && order[1] == 32);
+    ngb_timers_poll(0, change_timers);
+    CHECK(visited == 3 && order[2] == 1);
+    CHECK(ngb_timer_arm(32, 0, 0, 1, 32) == 0);
+    ngb_timers_reset();
+    ngb_timers_poll(0, change_timers);
+    CHECK(visited == 3);
     puts("Guest timers: one-shot/periodic/rearm/cancel/callback/overflow passed");
 }

@@ -35,12 +35,17 @@ void ngb_audio_reset(void)
     for (unsigned i=0; i<9; ++i) apu_config[NV_PAPU_TVL2D/4+i]=0xffff;
 }
 
-uint32_t ngb_audio_irq(unsigned line)
+static inline __attribute__((always_inline)) uint32_t audio_irq_bits(unsigned line)
 {
     if (line == 6)
         return ac97[0x130] & 0x51;
     uint32_t enable = apu_config[NV_PAPU_IEN / 4];
     return (enable & 1) ? (enable & apu_config[NV_PAPU_ISTS / 4] & ~1u) : 0;
+}
+
+uint32_t ngb_audio_irq(unsigned line)
+{
+    return audio_irq_bits(line);
 }
 
 uint32_t ngb_ac97_read(uint32_t va, unsigned size)
@@ -326,13 +331,19 @@ void ngb_apu_write(uint32_t va, uint32_t value)
 /* A finished voice stays on its guest-owned list until DirectSound unlinks
  * it in the SE2FE_IDLE_VOICE trap handler. Report a single method at a time
  * and keep its parameters latched until the guest resumes the front end. */
-static void report_idle_voice(void)
+static inline int idle_scan_due(void)
 {
     uint32_t control=apu_config[NV_PAPU_FECTL/4];
-    if (last_idle_scan_frame == last_audio_frame || voice_engine_paused ||
+    return !(last_idle_scan_frame == last_audio_frame || voice_engine_paused ||
         (apu_config[NV_PAPU_ISTS/4] & NV_PAPU_ISTS_FETINTSTS) ||
         (control & NV_PAPU_FECTL_FEMETHMODE) ||
-        !(apu_config[NV_PAPU_FETFORCE1/4] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE)) return;
+        !(apu_config[NV_PAPU_FETFORCE1/4] & NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE));
+}
+
+static void report_idle_voice(void)
+{
+    if (!idle_scan_due()) return;
+    uint32_t control = apu_config[NV_PAPU_FECTL / 4];
     /* The list and ACTIVE bit live in guest memory. Recheck them each APU
      * frame, including after an acknowledged trap whose voice is still linked. */
     last_idle_scan_frame = last_audio_frame;
@@ -387,3 +398,29 @@ void *ngb_dsp_memory(uint32_t address, size_t bytes)
         return NULL;
     return (unsigned char *)dsp_words[bank == 0xfe85] + offset;
 }
+
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+int ngb_audio_irqs_quiet(void)
+{
+    return !(audio_irq_bits(5) | audio_irq_bits(6));
+}
+
+int ngb_audio_quiet(uint64_t elapsed, uint64_t until)
+{
+    if (audio_irq_bits(5) | audio_irq_bits(6)) return 0;
+    // Check the same sample cursor and idle list as a full service.
+    if (until > UINT64_MAX / 48 || elapsed * 48 / 32000000 != last_audio_frame ||
+        until * 48 / 32000000 != last_audio_frame || idle_scan_due())
+        return 0;
+
+    // The game can replace either word between polls, even within an APU frame.
+    uint32_t table = apu_config[NV_PAPU_GPSADDR / 4];
+    if (!table || !(dsp_words[0][NV_PAPU_GPRST / 4] & NV_PAPU_GPRST_GPDSPRST))
+        return 1;
+    uint32_t page, command;
+    if (!ngb_dma_peek_word(table, &page)) return 0;
+    if (!page || (page & 4095)) return 1;
+    return page < 0x08000000u && ngb_dma_peek_word(page + 0x810, &command) &&
+           command != 2 && command != 3;
+}
+#endif

@@ -2,6 +2,8 @@
 walk the same worker ring without a run-time division at each parked thread."""
 from pathlib import Path
 def timers(source):
+ if 'static uint64_t next_check = UINT64_MAX;' in source:
+    return source
  k='void ngb_timers_reset(void) {'
  source=source.replace(k,'static uint64_t earliest;\n'+k+' earliest=UINT64_MAX;')
  k='    timers[i].armed = 1;'
@@ -13,6 +15,8 @@ def timers(source):
  assert source.count(k)==1
  return source.replace(k,k+'\n    earliest=UINT64_MAX;\n    for(int i=0;i<32;i++) if(timers[i].armed && timers[i].due<earliest) earliest=timers[i].due;')
 def workers(s):
+ if 'if (++i == thread_count) i = 0;' in s:
+    return s
  k='    for (unsigned n = 1; n < thread_count; ++n) {\n        unsigned i = (running_worker + n) % thread_count;'
  assert s.count(k)==1
  return s.replace(k,'    unsigned i=running_worker;\n    for (unsigned n = 1; n < thread_count; ++n) {\n        if (++i == thread_count) i=0;')

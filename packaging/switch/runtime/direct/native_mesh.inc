@@ -56,6 +56,10 @@ static int mesh_particle_uses_defaults(uint32_t particle)
     return blend_mode == 6 && blend_op == 2 && !flags[9];
 }
 
+#ifdef NGB_NATIVE_XDK
+#include "particle_defaults.inc"
+#endif
+
 static void mesh_global_command(void)
 {
     PUSH32(esp, 0x0030C27Du);
@@ -78,7 +82,10 @@ static void mesh_global_command(void)
     int preserves_state = callback == 0x001D7800u ||
         (callback == 0x00127290u && mesh_particle_uses_defaults(MEM32(esp + 4)));
     unsigned owner = preserves_state ? 0 : ngb_d3d_model_suspend();
-    RECOMP_ICALL_SAFE_AT(callback, before, 0x0030C332u);
+#ifdef NGB_NATIVE_XDK
+    if (!preserves_state || !particle_default_setup(callback))
+#endif
+        RECOMP_ICALL_SAFE_AT(callback, before, 0x0030C332u);
     if (!preserves_state) ngb_d3d_model_resume(owner);
     POP32(esp, ecx);
     esp += 4;

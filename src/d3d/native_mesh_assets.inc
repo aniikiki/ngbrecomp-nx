@@ -1,26 +1,15 @@
 // Owned by the title thread. Only immutable index snapshots are shared with
 // the submission thread. Entries contain no borrowed pointers into guest RAM.
 namespace mesh_assets {
-struct FixedState {
-    uint32_t source[10]{}, blend[4]{}, stencil[2]{};
-
-    void Decode(const uint32_t* words) {
-        std::memcpy(source, words, sizeof source);
-        blend[0] = 0; blend[1] = words[6]; blend[2] = words[7]; blend[3] = words[3];
-        stencil[0] = 1; stencil[1] = words[8];
-    }
-};
-
 struct Mesh {
     uint32_t address{}, archive{};
-    FixedState fixed;
     std::shared_ptr<const gpu::IndexSnapshot> indices;
 
     const std::shared_ptr<const gpu::IndexSnapshot>& ResolveIndices(const uint8_t* live, uint32_t count) {
         // Guest writes can bypass the XDK Lock API. A pending draw keeps its
         // immutable version even when the title recycles the very same bytes.
         const size_t bytes = size_t(count) * 2;
-        if (!indices || indices->count() != count || std::memcmp(indices->data(), live, bytes)) {
+        if (!indices || indices->count() != count || !gpu::EqualBytes(indices->data(), live, bytes)) {
             std::vector<uint16_t> copy(count);
             std::memcpy(copy.data(), live, bytes);
             indices = std::make_shared<gpu::IndexSnapshot>(std::move(copy));
@@ -29,7 +18,7 @@ struct Mesh {
     }
 };
 
-struct Bucket { Mesh ways[2]; unsigned next{}; };
+struct alignas(64) Bucket { Mesh ways[2]; unsigned next{}; };
 static Bucket buckets[1024];
 
 static Bucket& BucketFor(uint32_t address) {
@@ -43,7 +32,7 @@ static Mesh* Find(uint32_t address) {
     return nullptr;
 }
 
-static Mesh& Register(uint32_t address, uint32_t archive, const uint32_t* fixed) {
+static Mesh& Register(uint32_t address, uint32_t archive) {
     auto& bucket = BucketFor(address);
     auto* mesh = Find(address);
     if (!mesh) {
@@ -54,7 +43,6 @@ static Mesh& Register(uint32_t address, uint32_t archive, const uint32_t* fixed)
     mesh->address = address;
     mesh->archive = archive;
     mesh->indices.reset();
-    mesh->fixed.Decode(fixed);
     return *mesh;
 }
 

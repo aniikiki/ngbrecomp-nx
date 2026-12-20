@@ -65,7 +65,12 @@ static void ordered_icall(uint32_t t, uint32_t before, uint32_t) {
 #undef RECOMP_ENTRY
 #define RECOMP_ENTRY(va) (++ngb_guest_polls)
 #define ngb_guest_block_poll() (++ngb_guest_polls)
+#define CMP_GE(a,b) ((a)>=(b))
+static void sorted_mesh_call() {
+    if (!ngb_native_mesh_enabled || !ngb_direct_mesh()) sub_0030BCA0();
+}
 #include "reference_render_list.inc"
+#undef CMP_GE
 #undef ngb_guest_block_poll
 static int ordered_hook(int fn) {
     if (fn == D3DF_D3DDevice_SetRenderState_LineWidth) sub_003C56A0();
@@ -75,10 +80,39 @@ static int ordered_hook(int fn) {
     return 1;
 }
 #define d3d_hook ordered_hook
+#define NGB_NATIVE_XDK
 #include "../../runtime/direct/native_render_list.inc"
+#undef NGB_NATIVE_XDK
 #undef d3d_hook
 #undef RECOMP_ENTRY
 #define RECOMP_ENTRY(va) ((void)0)
+
+static bool accept_scene_instances;
+static std::vector<unsigned> previous_stages;
+extern "C" int ngb_scene_draw_instance(uint32_t, unsigned, int enter, NgbSceneMaterial* material) {
+    if (!accept_scene_instances) return 0;
+    if (enter) ngb_d3d_model_scope(1);
+    previous_stages.push_back(material->stages);
+    material->stages = 1;
+    return 1;
+}
+
+static void test_list_material_boundary() {
+    std::memset(HostPtr(tree, 100), 0, 100);
+    for (unsigned i = 0; i < 5; ++i) {
+        uint32_t node = tree + 20 * i;
+        MEM32(node) = args; MEM32(node + 4) = i == 2 ? 0x123456 : 0x1cb260;
+        if (i < 4) MEM32(node + 16) = node + 20;
+    }
+    MEM32(args + 20) = 0; MEMF(args + 16) = 1;
+    MEM32(0xd21e48) = 1; ngb_pending_dpcs = 0; g_df = 0;
+    accept_scene_instances = true;
+    esp = top; MEM32(esp + 4) = tree;
+    if (!ngb_direct_render_list() || model_depth || esp != top + 4 ||
+        previous_stages != std::vector<unsigned>{NGB_SCENE_NO_MATERIAL, 1, NGB_SCENE_NO_MATERIAL, 1})
+        std::abort();
+    accept_scene_instances = false;
+}
 
 static void test_render_list() {
     for (unsigned test=0; test<512; ++test) {
@@ -223,4 +257,81 @@ static void test_model_polls() {
     }
     ngb_pending_dpcs=0;
     std::puts("PASS: 128 model scheduler comparisons, including pending callbacks");
+}
+
+static void test_sorted_part(unsigned test, uint32_t mat, float alpha)
+{
+    constexpr uint32_t payload=args+0x80, instance=args+0x100, model=args+0x200;
+    constexpr uint32_t world=args+0x300, commands=args+0x400;
+    const bool lit=test&1;
+    uint32_t index=(test/2)%3, kind=test%97==0?9:unsigned(lit);
+    MEM32(payload)=kind;
+    MEM32(payload+4)=instance;
+    MEM32(payload+8)=index;
+    MEMF(payload+12)=alpha;
+    MEM32(instance+(lit?28:0))=world;
+    MEM32(instance+(lit?20:8))=model;
+    MEM32(instance+(lit?24:20))=test%7==0?0:commands;
+    MEMF(instance+36)=alpha;
+    MEM32(instance+60)=test&2;
+    MEM32(model+0x94+32*index)=mat;
+    for(unsigned i=0;i<16;++i)MEM32(world+4*i)=0x3f000000u+test+i;
+    MEM32(0xd21e48)=test%9?1:4;
+    MEM32(0xd21e40)=test&1?3:1;
+    MEM32(0x977bd4)=test&4?world:0;
+    constexpr uint32_t chain=commands+96;
+    uint32_t head=commands;
+    if (test&8) {
+        MEM32(head)=UINT32_MAX;
+        MEM32(head+4)=0x1550;
+        MEM32(head+8)=(test&16)?chain:0;
+        MEM32(head+12)=0x1554;
+        MEM32(head+16)=head+32;
+        MEM8(chain)=0xff; MEM8(chain+1)=10;
+        MEM32(chain+4)=0x555; MEM32(chain+8)=0x777;
+        MEM32(chain+12)=test&32?chain+16:0;
+        MEM8(chain+16)=0xff; MEM8(chain+17)=10;
+        MEM32(chain+20)=0x556; MEM32(chain+24)=0x778;
+        MEM32(chain+28)=0;
+        head+=32;
+    }
+    MEM32(head)=index+int(test%3)-1;
+    MEM32(head+4)=0; MEM32(head+8)=0; MEM32(head+12)=0;
+    MEM32(head+16)=test%5?head+32:0;
+    MEM32(head+32)=index; MEM32(head+36)=0; MEM32(head+40)=0;
+    MEM32(head+44)=0; MEM32(head+48)=0;
+
+    Snapshot input;
+    auto run=[&](bool native) {
+        input.Restore();
+        std::memset(HostPtr(top-640,648),0xa5,648);
+        esp=top; MEM32(esp)=0x308d6f; MEM32(esp+4)=payload;
+        ebx=0xaaaa;esi=0xbbbb;edi=0xcccc;g_seh_ebp=0xdddd;g_ebp=0xeeee;
+        eax=0x101;ecx=payload;edx=0x202;xmm0={{6,7,8,9}};
+        g_df=0; ngb_guest_polls=test%64; ngb_poll_mask=63; ngb_pending_dpcs=test%43==0;
+        ordered_trace.clear(); bindings.clear(); events.clear(); draws.clear();
+        model_depth=native?1:0;
+        if(native)render_sorted_part();
+        else sub_001CB3B0();
+        if (model_depth!=unsigned(native)||esp!=top+4)std::abort();
+        model_depth=0; ngb_pending_dpcs=0;
+        SyncState(); capture_ordered(0);
+        for(unsigned offset=0;offset<648;offset+=4)ordered_trace.push_back(MEM32(top-640+offset));
+        ordered_trace.push_back(ngb_guest_polls);
+        return Snapshot();
+    };
+    Snapshot ref=run(false);
+    auto trace=ordered_trace;auto bind=bindings;auto cmds=events;auto states=draws;
+    Snapshot got=run(true);
+    bool ok=draws.size()==states.size();
+    for(size_t i=0;i<draws.size()&&ok;++i)ok=!std::memcmp(&draws[i],&states[i],sizeof(gpu::State));
+    if(!ok||trace!=ordered_trace||bind!=bindings||cmds!=events||ref.bytes!=got.bytes){
+        size_t pos=std::mismatch(trace.begin(),trace.end(),ordered_trace.begin(),ordered_trace.end()).first-trace.begin();
+        std::fprintf(stderr,"sorted case %u first trace mismatch %zu (%x/%x) memory %d binds %d events %d draws %d\n",
+           test,pos,pos<trace.size()?trace[pos]:0u,pos<ordered_trace.size()?ordered_trace[pos]:0u,
+           ref.bytes!=got.bytes,bind!=bindings,cmds!=events,!ok);
+        std::abort();
+    }
+    input.Restore();
+    ngb_guest_polls=test; ngb_poll_mask=test%3?63:3;
 }

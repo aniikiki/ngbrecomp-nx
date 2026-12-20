@@ -138,6 +138,19 @@ static void NativeMixedStateContract(const gpu::State& particle, const gpu::Text
     screen.tss[0][gpu::kTssColorOp] = screen.tss[0][gpu::kTssAlphaOp] = 2;
     const uint32_t texture = particle.textures[0], original = R32(texture + 4);
     const uint32_t black = NativeData(16);
+    const uint32_t other_vb = scratch + 192, other_texture = scratch + 224;
+    const unsigned stride = particle.streams[0].stride;
+    const uint32_t narrow = NativeData(4 * stride);
+    std::memcpy(HostPtr(narrow | 0x80000000u, 4 * stride),
+                HostPtr(R32(particle.streams[0].vb + 4) | 0x80000000u, 4 * stride), 4 * stride);
+    for (unsigned v = 0; v < 4; ++v) {
+        uint32_t x = (narrow | 0x80000000u) + v * stride;
+        W32(x, std::bit_cast<uint32_t>(std::bit_cast<float>(R32(x)) * .5f));
+    }
+    W32(other_vb, R32(particle.streams[0].vb)); W32(other_vb + 4, narrow);
+    std::memcpy(HostPtr(other_texture, 20), HostPtr(texture, 20), 20);
+    W32(other_texture + 4, black);
+    screen.constants_revision = screen.lights_revision = 1;
     std::array<uint32_t, width * height> reference{};
     const uint16_t indices[] = {0, 1, 2, 3};
     for (bool individual : {true, false}) {
@@ -156,20 +169,37 @@ static void NativeMixedStateContract(const gpu::State& particle, const gpu::Text
             live.transforms[2] = particle.transforms[2]; live.transforms[3] = particle.transforms[3];
             live.transforms[2][12] = shift;
             std::memcpy(HostPtr(vertices, sizeof triangle), triangle, sizeof triangle);
+            // Slot seven changes on the scene command. A later particle can
+            // advertise just slot zero and must still inherit the new slot.
+            live.lights[7][25] = i + 1;
+            live.lights_revision = 2 + i * 10;
             g_backend->DrawPrepared(live, 5, 0, 3, nullptr, {++revision, ~0u});
-            for (unsigned n = 0; n < 3; ++n) {
+            for (unsigned n = 0; n < 8; ++n) {
                 // The same texture object changes backing between otherwise
                 // batchable strips. Earlier draws must see the earlier header.
                 W32(texture + 4, n == 1 ? black : original);
                 live = particle;
+                live.constants_revision = 1;
+                live.lights_revision = 3 + i * 10 + n / 4;
+                live.lights[0][25] = live.lights_revision;
+                live.lights[7][25] = i + 1;
+                if (i == 4 && n >= 4) {
+                    // A skipped producer revision invalidates any short bound.
+                    if (n == 4) ++revision;
+                    live.lights[7][25] = 99;
+                }
+                if (n & 1) live.streams[0].vb = other_vb;
+                if (n & 2) live.textures[0] = other_texture;
                 live.transforms[2][12] = shift;
                 live.transforms[256][12] = .12f * n;
                 live.rs[gpu::kRsTextureFactor] = 0x70583028 + n * 0x00021303;
                 live.simple[gpu::kMColorWriteEnable / 4] = 0x01010101;
                 const uint32_t changed = individual ? ~0u : n == 0 ? ~gpu::PreparedState::ViewMatrices :
-                    gpu::PreparedState::InstanceValues | gpu::PreparedState::HeaderWrite(texture);
+                    gpu::PreparedState::InstanceValues | gpu::PreparedState::HeaderWrite(texture) |
+                    gpu::PreparedState::Streams | gpu::PreparedState::TexturesAndPalettes |
+                    gpu::PreparedState::HeaderBindings;
                 g_backend->DrawPrepared(live, 6, 0, 4, reinterpret_cast<const uint8_t*>(indices),
-                                        {++revision, changed});
+                                        {++revision, changed, 1});
             }
             live = screen;
             const ScreenVertex ends[] = {{1,y,.25f,1,0xff80f040}, {14,y+1,.25f,1,0xff80f040}};
@@ -189,6 +219,7 @@ static void NativeMixedStateContract(const gpu::State& particle, const gpu::Text
         if (!painted || painted == reference.size()) ngb_stop("interleaved recorder coverage", painted);
     }
     W32(texture + 4, original);
+    if (!ngb_contiguous_free(narrow | 0x80000000u)) ngb_stop("interleaved vertex cleanup", narrow);
     if (!ngb_contiguous_free(black | 0x80000000u)) ngb_stop("interleaved texture cleanup", black);
     ngb_graphics_pool_free(scratch);
     std::fprintf(stderr, "[MIXED-STATE-PASS] interleaved scene, lines and translucent particles, mutable vertices, inherited view, fence\n");
@@ -197,6 +228,7 @@ static void NativeMixedStateContract(const gpu::State& particle, const gpu::Text
 // Compare the recorder and Vulkan instance path with individual draws. Sparse
 // indices take the assembler's non-indexed path even for an Xbox indexed strip.
 extern "C" uint64_t ngb_test_instanced_draws(bool indexed);
+extern "C" uint64_t ngb_test_indexed_draws();
 static void NativeBillboardContract() {
     constexpr unsigned width = 16, height = 8;
     struct Vertex { float x, y, z; uint32_t colour; float u, v; };
@@ -240,6 +272,172 @@ static void NativeBillboardContract() {
     tint[gpu::kTssResultArg] = 1;
     gpu::TextureDesc output;
     if (!gpu::Describe(surface, output)) ngb_stop("billboard contract target", surface);
+    {
+        auto state = s;
+        auto& t = state.tss[0];
+        t[gpu::kTssColorOp] = t[gpu::kTssAlphaOp] = 4;
+        t[gpu::kTssColorArg2] = t[gpu::kTssAlphaArg2] = 1;
+        auto& f = state.tss[1];
+        f[gpu::kTssColorOp] = 3;
+        f[gpu::kTssColorArg2] = 1;
+        state.simple[gpu::kMDestBlend / 4] = 0x303;
+        state.simple[gpu::kMColorWriteEnable / 4] = 0x01010101;
+        state.rs[gpu::kRsStencilEnable] = 1;
+        state.simple[gpu::kMStencilFunc / 4] = 0x207;
+        state.simple[gpu::kMStencilWriteMask / 4] = ~0u;
+        state.rs[gpu::kRsStencilFail] = state.simple[gpu::kMStencilZFail / 4] = state.simple[gpu::kMStencilPass / 4] = 0x1e00;
+        uint32_t bindings[4], images[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            bindings[i] = NativePool(64);
+            const uint32_t header = bindings[i] + 32, vb = NativeData(sizeof quad);
+            images[i] = header;
+            const uint32_t size = NativeTextureHeader(32, 16, 1, 4, 0x0f, 0, false, false, header+12, header+16);
+            const uint32_t image = NativeData(size);
+            W32(bindings[i], 0x01000001); W32(bindings[i]+4, vb);
+            W32(header, 0x01040001); W32(header+4, image);
+            gpu::TextureDesc desc;
+            if (!gpu::Describe(header, desc)) ngb_stop("mixed quad texture header", header);
+            const uint16_t colours[] = {0xf800, 0x07e0, 0x001f, 0xf81f};
+            for (unsigned level = 0; level < desc.levels; ++level) {
+                const uint32_t base = (image | 0x80000000u) + gpu::LevelOffset(desc, level);
+                for (unsigned offset = 0; offset < gpu::LevelSize(desc, level); offset += 16) {
+                    W32(base + offset, 0xff);
+                    W32(base + offset + 8, colours[(i + level) % 4]);
+                    W32(base + offset + 12, 0x50505050);
+                }
+            }
+            Vertex local[4];
+            std::memcpy(local, quad, sizeof local);
+            for (auto& v : local) { v.x += (float(i)-1.5f)*.07f; v.u += float(i)*.1f; }
+            std::memcpy(HostPtr(vb | 0x80000000u, sizeof local), local, sizeof local);
+        }
+        enum class Coverage { Visible, Mixed, Faded, Offscreen, EmptyTexture };
+        auto verify = [&](bool mipmapped, bool reverse, unsigned expected_draws = 1,
+                          Coverage coverage = Coverage::Visible, unsigned texture_count = 4, unsigned texture_repeat = 1) {
+            t[gpu::kTssMinFilter] = t[gpu::kTssMagFilter] = mipmapped ? 2 : 1;
+            t[gpu::kTssMipFilter] = mipmapped ? 2 : 0;
+            std::vector<uint32_t> reference(size_t(output.width) * output.height);
+            uint64_t before_draws = 0;
+            enum class Submission { Individual, Recorded, Ordered };
+            for (auto mode : {Submission::Individual, Submission::Recorded, Submission::Ordered}) {
+                const bool grouped = mode != Submission::Individual;
+                g_backend->Clear(state, 0, nullptr, gpu::kClearTarget | gpu::kClearZ, 0x50342516, 1, 0);
+                uint64_t first = ngb_test_indexed_draws();
+                std::array<gpu::OrderedParticleQuad, 28> quads;
+                for (unsigned i = 0; i < quads.size(); ++i) {
+                    const unsigned slot = reverse ? 3-i%4 : i%4;
+                    const unsigned image = (i / texture_repeat) % texture_count;
+                    state.textures[0] = images[reverse ? texture_count - 1 - image : image];
+                    state.streams[0] = {bindings[slot], sizeof(Vertex)};
+                    const bool faded = coverage == Coverage::Faded || (coverage == Coverage::Mixed && i%7 == 0);
+                    const unsigned opacity = faded ? 0 : 0x40u + 3*i;
+                    state.rs[gpu::kRsTextureFactor] = (opacity << 24) | 0xffffff;
+                    const bool outside = coverage == Coverage::Offscreen || (coverage == Coverage::Mixed && i%5 == 2);
+                    state.transforms[256][12] = outside ? 4.f : 0.f;
+                    state.transforms[256][13] = (int(i%3)-1)*.12f;
+                    auto& q = quads[i];
+                    q = {{state.transforms[256], state.rs[gpu::kRsTextureFactor]}, state.streams[0], state.textures[0],
+                         {0,1,2,uint16_t(i%7 ? 3 : 2)}};
+                    if (mode == Submission::Ordered) continue;
+                    g_backend->DrawPrepared(state, 6, 0, 4, reinterpret_cast<const uint8_t*>(q.indices.data()), {0, ~0u});
+                    if (!grouped) g_backend->Fence();
+                }
+                if (mode == Submission::Ordered) {
+                    g_backend->RecordOrderedQuads(state, quads, {1, ~0u});
+                    const auto& last = quads.back();
+                    if (state.streams[0].vb != last.stream.vb || state.textures[0] != last.texture ||
+                        state.transforms[256] != last.instance.world || state.rs[gpu::kRsTextureFactor] != last.instance.factor)
+                        ngb_stop("ordered quad final bindings or pose", 0);
+                }
+                g_backend->Sync(output.data, gpu::TotalSize(output));
+                const uint64_t draws = ngb_test_indexed_draws() - first;
+                if ((coverage == Coverage::Faded || coverage == Coverage::EmptyTexture) && draws)
+                    ngb_stop("invisible particle reached Vulkan", unsigned(draws));
+                if (!grouped) before_draws = draws;
+                else if (draws != (before_draws ? expected_draws : 0))
+                    ngb_stop("mixed quad draw count", unsigned(draws));
+                else if (!reverse && !mipmapped && expected_draws == 1 && coverage == Coverage::Visible)
+                    std::fprintf(stderr, "[MIXED-QUAD-DRAWS] individual=%u grouped=%u producer=%u\n",
+                                 unsigned(before_draws), unsigned(draws), unsigned(mode == Submission::Ordered));
+                for (unsigned y=0; y<output.height; ++y) for (unsigned x=0; x<output.width; ++x) {
+                    const auto px = R32(output.data + y*output.pitch + 4*x);
+                    auto& expected = reference[y*output.width+x];
+                    if (!grouped) expected = px;
+                    else if (px != expected) ngb_stop("mixed quad order or sampling", y*width+x);
+                }
+            }
+            return reference;
+        };
+        const auto point = verify(false, false);
+        if (point == verify(false, true)) ngb_stop("mixed quad transparency order did not affect pixels", 0);
+        const auto filtered = verify(true, false);
+        if (filtered == point || filtered == verify(true, true)) ngb_stop("mixed quad mip or ordering coverage", 0);
+        verify(true, false, 1, Coverage::Visible, 1);
+        verify(true, true, 1, Coverage::Visible, 2);
+        {
+            auto small = output;
+            const auto large = NativeCreateSurface(128, 128, 0x12);
+            state.rt = SurfaceOf(large);
+            state.zs = SurfaceOf(NativeCreateSurface(128, 128, 0x2e));
+            state.viewport.w = state.viewport.h = 128;
+            if (!gpu::Describe(large, output)) ngb_stop("particle coverage target", large);
+            verify(true, false, 28); // Large alternating layers keep their scalar pixel shader.
+            verify(true, false, 28, Coverage::Visible, 2, 2); // Pairs do not pay for copying both vertex streams.
+            verify(true, false, 7, Coverage::Visible, 2, 4);  // Longer same-image sequences still merge in order.
+            verify(true, false, 1, Coverage::Visible, 1); // Large layers using one image can still merge.
+            state.viewport.w = state.viewport.h = 8;
+            verify(true, false); // A small footprint on the same large target can use all four images.
+            std::fprintf(stderr, "[PARTICLE-COVERAGE-PASS] large alternating layers 28 draws, texture pairs 28, texture fours 7, large single image 1, small alternating layers 1\n");
+            output = small;
+            state.rt = s.rt; state.zs = s.zs; state.viewport = s.viewport;
+        }
+        state.simple[gpu::kMZWriteEnable / 4] = 1;
+        if (point != verify(false, false, 28)) ngb_stop("mixed quad writable-depth fallback", 0);
+        state.simple[gpu::kMZWriteEnable / 4] = 0;
+        state.simple[gpu::kMDestBlend / 4] = 1;
+        t[gpu::kTssAddressU] = t[gpu::kTssAddressV] = 1;
+        // Two different occupied tile regions, a fully empty image and a mip chain
+        // share one draw. The masks and UV gradients must follow the selected slot.
+        uint32_t mask_headers = NativePool(3*32);
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint32_t header = mask_headers+32*i;
+            const unsigned bytes = NativeTextureHeader(32,32,1,1,0x0f,0,false,false,header+12,header+16);
+            const uint32_t data = NativeData(bytes);
+            W32(header,0x01040001); W32(header+4,data);
+            auto* blocks = static_cast<uint8_t*>(HostPtr(data | 0x80000000u,bytes));
+            std::memset(blocks,0,bytes);
+            for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 8; ++x) {
+                if ((i == 0 && x < 3) || (i == 1 && y >= 5)) {
+                    auto* block = blocks + 16*(8*y+x);
+                    block[0] = 255;
+                    block[8] = i ? 0xe0 : 0x00;
+                    block[9] = i ? 0x07 : 0xf8;
+                }
+            }
+            images[i] = header;
+        }
+        const auto visible = verify(true, false);
+        const auto faded = verify(true, false, 1, Coverage::Faded);
+        verify(false, false, 1, Coverage::Visible, 1);
+        verify(true, true, 1, Coverage::Mixed, 2);
+        verify(false, true, 1, Coverage::Mixed, 3);
+        if (visible == faded || verify(false, true) == faded || verify(true, true, 1, Coverage::Mixed) == faded ||
+            verify(false, false, 1, Coverage::Offscreen) != faded)
+            ngb_stop("sparse mixed quad coverage", 0);
+        std::fill_n(images, 4, mask_headers+64);
+        if (verify(false,false,1,Coverage::EmptyTexture) != faded)
+            ngb_stop("empty mixed texture changed output", 0);
+        std::fprintf(stderr,"[MASKED-QUAD-PASS] distinct coverage masks, mixed mip chains, faded and offscreen quads\n");
+        for (unsigned i = 0; i < 3; ++i)
+            if (!ngb_contiguous_free(R32(mask_headers+32*i+4) | 0x80000000u)) ngb_stop("sparse quad cleanup", i);
+        ngb_graphics_pool_free(mask_headers);
+        for (auto binding : bindings) {
+            if (!ngb_contiguous_free(R32(binding + 4) | 0x80000000u) ||
+                !ngb_contiguous_free(R32(binding + 36) | 0x80000000u)) ngb_stop("mixed quad cleanup", binding);
+            ngb_graphics_pool_free(binding);
+        }
+        std::fprintf(stderr, "[MIXED-QUAD-PASS] four textures and vertex streams, both translucent orders, point and trilinear mips\n");
+    }
     int layer_order = 0;
     bool clipped_spray = false;
     auto check = [&](uint16_t last, unsigned mask, bool can_batch, uint32_t background = 0, bool zero_last = false, bool long_strip = false, bool resident = false) {

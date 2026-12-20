@@ -38,6 +38,7 @@ static void* HostPtr(uint32_t a, size_t n=4) {
     if (a>=0x80002000u && uint64_t(a)+n<=0x80002000ull+payload.size()) return payload.data()+a-0x80002000u;
     throw std::runtime_error("test memory overread");
 }
+static const void* ReadPtr(uint32_t a, size_t n) { return HostPtr(a, n); }
 static uint32_t R32(uint32_t a) { uint32_t v; std::memcpy(&v, HostPtr(a), 4); return v; }
 static std::vector<uint32_t> draws;
 static std::shared_ptr<const gpu::IndexSnapshot> last_snapshot;

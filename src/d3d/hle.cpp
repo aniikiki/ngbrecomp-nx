@@ -63,9 +63,49 @@ extern "C" int ngb_d3d_native_enabled(void) {
 }
 #endif
 using kernel::HostPtr;
-using kernel::R32;
 #ifdef NGB_DIRECT3D
-using kernel::ReadPtr;
+// The VM publishes full pages only while they alias the linear RAM image.
+// On the high bank, live render targets must still take the synchronized
+// accessor. Reads through other mappings keep the bank and allocation checks.
+extern "C" uint16_t ngb_fast_page_bytes[1u << 20];
+namespace submission {
+// Share the slow path for page boundaries, tracked targets and unusual
+// mappings. Keep constant descriptor widths at the individual load sites.
+[[gnu::noinline]] static const void* CheckedRead(uint32_t va, size_t bytes) {
+    return kernel::ReadPtr(va, bytes);
+}
+[[gnu::always_inline]] inline const void* ReadPtr(uint32_t va, size_t bytes) {
+    if (__builtin_constant_p(va) && va < (64u << 20)) return kernel::ReadPtr(va, bytes);
+    const uint32_t physical = va & 0x7fffffffu;
+    if (__builtin_expect(bytes && bytes <= 4096 && (va & 4095u) + bytes <= ngb_fast_page_bytes[va >> 12], 1) &&
+        (!(va & 0x80000000u) || (physical < (128u << 20) && !ngb_target_pages[physical >> 12])))
+        return ngb_fast_ram + physical;
+    return CheckedRead(va, bytes);
+}
+[[gnu::always_inline]] inline uint32_t R32(uint32_t va) {
+    uint32_t value;
+    std::memcpy(&value, ReadPtr(va, sizeof value), sizeof value);
+    return value;
+}
+
+// Call arguments normally come from the low guest stack. Keep this load
+// at the use site since a binding or a callback can overwrite an argument.
+[[gnu::noinline]] static uint32_t OtherArgument(uint32_t va) {
+    return R32(va);
+}
+[[gnu::always_inline]] inline uint32_t Argument(uint32_t va) {
+    if (__builtin_expect(va < (64u << 20) && (va & 4095u) + 4 <= ngb_fast_page_bytes[va >> 12], 1)) {
+        uint32_t value;
+        std::memcpy(&value, ngb_fast_ram + va, sizeof value);
+        return value;
+    }
+    return OtherArgument(va);
+}
+}  // namespace submission
+using submission::R32;
+using submission::ReadPtr;
+#else
+using kernel::R32;
 #endif
 using kernel::W32;
 
@@ -76,7 +116,11 @@ enum Reg { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
 // the call: registers as the hook saw them, stack arguments above the return address
 struct Call {
     uint32_t* r;
+#ifdef NGB_DIRECT3D
+    [[gnu::always_inline]] uint32_t a(int i) const { return submission::Argument(r[ESP] + 4 + 4 * i); }
+#else
     uint32_t a(int i) const { return R32(r[ESP] + 4 + 4 * i); }
+#endif
     float af(int i) const { uint32_t v = a(i); float f; std::memcpy(&f, &v, 4); return f; }
 };
 
@@ -96,6 +140,11 @@ uint64_t compact_draws, compact_indices;
 bool native_mesh_coherent;
 uint32_t native_mesh_changed = ~0u;
 uint64_t native_mesh_revision;
+uint32_t native_light_end;
+void MarkLightWrite(uint32_t slot) {
+    ++g_state.lights_revision;
+    native_light_end = std::max(native_light_end, slot + 1);
+}
 unsigned native_model_depth;
 uint64_t native_mesh_attempts, native_mesh_batches, native_mesh_draws, native_mesh_syncs, native_mesh_reused;
 extern uint32_t native_draws;
@@ -121,8 +170,8 @@ void SetDrawStream(unsigned stream, uint32_t buffer, uint32_t stride) {
     auto& slot = g_state.streams[stream];
 #ifdef NGB_DIRECT3D
     if (slot.vb == buffer && slot.stride == stride) return;
-    MarkDrawState(Groups::Streams);
-    if (slot.vb != buffer) MarkDrawState(Groups::HeaderBindings | Groups::HeaderWrite(buffer));
+    MarkDrawState(Groups::StreamBinding(stream));
+    if (slot.vb != buffer) MarkDrawState(Groups::BoundHeader(stream) | Groups::HeaderWrite(buffer));
 #endif
     slot = {buffer, stride};
 }
@@ -217,7 +266,11 @@ void SyncDrawConstants() {
     auto* dst = reinterpret_cast<uint8_t*>(g_state.vsc.data());
     uint32_t changes = 0;
     if (full) {
-        const auto* src = static_cast<const uint8_t*>(HostPtr(kVsConstants, sizeof(g_state.vsc)));
+        // The full vertex bank spans a page boundary in the permanent image.
+        // Preserve the general accessor during startup, before RAM is published.
+        static_assert(kVsConstants >= 0x8000 && sizeof(g_state.vsc) <= 0x1000000 - kVsConstants);
+        const auto* src = ngb_fast_ram ? ngb_fast_ram + kVsConstants :
+            static_cast<const uint8_t*>(HostPtr(kVsConstants, sizeof(g_state.vsc)));
         changes = gpu::SyncConstantRange<0, 7, block>(dst, src);
         std::array<std::array<float, 4>, 8> patched;
         std::memcpy(patched.data(), src + 7 * block, block);
@@ -242,7 +295,7 @@ void SyncDrawConstants() {
 // Inlined guest stores bypass the API. Compare the authoritative bank in
 // contiguous groups, and only write the mirror and publish a delta on change.
 static bool SyncBank(void* mirror, const void* guest, size_t bytes) {
-    if (!std::memcmp(mirror, guest, bytes)) return false;
+    if (gpu::EqualBytes(mirror, guest, bytes)) return false;
     std::memcpy(mirror, guest, bytes);
     return true;
 }
@@ -398,7 +451,9 @@ static gpu::CombatEffect CombatEffectUP(Call c) {
 #endif
 
 void Draw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, bool prepared = false,
-          gpu::CombatEffect effect = gpu::CombatEffect::None, const std::shared_ptr<const gpu::IndexSnapshot>& snapshot = {}) {
+          gpu::CombatEffect effect = gpu::CombatEffect::None, const std::shared_ptr<const gpu::IndexSnapshot>& snapshot = {},
+          [[maybe_unused]] std::span<const gpu::OrderedParticleQuad> quads = {},
+          [[maybe_unused]] uint16_t mesh_slot = 0) {
 #ifdef NGB_DIRECT3D
     if (!g_backend) return;
     bool measure = ngb_direct_detail_frame != 0;
@@ -435,16 +490,21 @@ void Draw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
         NativeDiagScope diag(ND_RECORD);
 #ifdef NGB_DIRECT3D
         if (prepared || ngb_d3d_native_enabled()) {
-            gpu::PreparedState changes{++native_mesh_revision, native_mesh_changed};
-            if (snapshot) g_backend->DrawSnapshot(g_state, prim, start, snapshot, changes, effect);
+            const auto limit = native_light_end <= g_state.lights.size() ? uint16_t(native_light_end) : uint16_t(0);
+            gpu::PreparedState changes{++native_mesh_revision, native_mesh_changed, limit, mesh_slot};
+            if (!quads.empty()) {
+                g_backend->RecordOrderedQuads(g_state, quads, changes);
+                native_mesh_revision += quads.size() - 1;
+            } else if (snapshot) g_backend->DrawSnapshot(g_state, prim, start, snapshot, changes, effect);
             else g_backend->DrawPrepared(g_state, prim, start, count, indices, changes, effect);
             native_mesh_changed = 0;
+            native_light_end = 0;
         } else
 #endif
             g_backend->Draw(g_state, prim, start, count, indices, nullptr, effect);
     }
 #ifdef NGB_DIRECT3D
-    if (ngb_d3d_native_enabled()) ++native_draws;
+    if (ngb_d3d_native_enabled()) native_draws += quads.empty() ? 1 : uint32_t(quads.size());
     if (measure) ngb_direct_draw_time(record_start - start_ns, ngb_elapsed_ns() - record_start);
 #endif
 }
@@ -551,9 +611,9 @@ void RunPushBuffer(uint32_t pb, bool prepared = false, gpu::CombatEffect effect 
         // the same decoder. Guest code can edit a packet without calling Lock.
         if (size <= 64 * 1024) {
             auto& entry = PushCacheSlot(data);
-            const auto* words = static_cast<const uint8_t*>(HostPtr(data, size));
+            const auto* words = static_cast<const uint8_t*>(ReadPtr(data, size));
             auto mesh = entry;
-            if (!mesh || mesh->commands.size() != size || std::memcmp(mesh->commands.data(), words, size)) {
+            if (!mesh || mesh->commands.size() != size || !gpu::EqualBytes(mesh->commands.data(), words, size)) {
                 auto result = std::make_shared<DecodedPush>();
                 result->commands.assign(words, words + size);
                 DecodePushBuffer(pb, data, size, [&](uint32_t prim, std::vector<uint16_t>& idx) {
@@ -693,7 +753,7 @@ bool Before(int fn, Call c, bool prepared_line = false) {
             const void* value = HostPtr(c.a(1));
 #ifdef NGB_DIRECT3D
             if (!std::memcmp(light.data(), value, sizeof(light))) break;
-            ++g_state.lights_revision;
+            MarkLightWrite(c.a(0));
 #endif
             std::memcpy(light.data(), value, sizeof(light));
         }
@@ -707,7 +767,7 @@ bool Before(int fn, Call c, bool prepared_line = false) {
     // resources: SetTexture (stage eax; texture), SetPalette (stage eax; palette), SetStreamSource
     // (stream eax, buffer ebx; stride)
     case D3DF_D3DDevice_SetTexture:
-        SetDrawWord(g_state.textures[c.r[EAX] & 3], c.a(0), Groups::TexturesAndPalettes | Groups::HeaderBindings | Groups::HeaderWrite(c.a(0)));
+        SetDrawWord(g_state.textures[c.r[EAX] & 3], c.a(0), Groups::TextureBinding(c.r[EAX] & 3) | Groups::BoundHeader(c.r[EAX] & 3) | Groups::HeaderWrite(c.a(0)));
         break;
     case D3DF_D3DDevice_SetPalette:
         SetDrawWord(g_state.palettes[c.r[EAX] & 3], c.a(0), Groups::TexturesAndPalettes | Groups::HeaderBindings | Groups::HeaderWrite(c.a(0)));
@@ -1245,6 +1305,37 @@ static bool NativeLightTableReady() {
     return native_push && !native_flushing && R32(kNativeDevice) == native_read;
 }
 
+// The model loop can hold this table only up to the next scheduled poll.
+// A bound slot needs neither allocation nor a write to the slot map.
+extern "C" uint32_t* ngb_d3d_active_lights(unsigned count, const uint8_t* frame) {
+    if (count < 2 || count > 8 || !frame || native_lights < 0x01000000u ||
+        !NativeLightTableReady() || R32(kNativeDevice + 0x7a8) < count) return nullptr;
+    const size_t bytes = count * 0x90;
+    auto* table = static_cast<uint32_t*>(DirectPage(native_lights, bytes));
+    if (!table) return nullptr;
+    // Include both calls' stack arguments in the overlap test.
+    const auto base = reinterpret_cast<uintptr_t>(table);
+    const auto top = reinterpret_cast<uintptr_t>(frame);
+    if (top < base + bytes && base < top + 124) return nullptr;
+    for (unsigned i = 0; i < count; ++i)
+        if (table[i * 36 + 35] >= 8) return nullptr;
+    return table;
+}
+
+extern "C" void ngb_d3d_update_active_light(uint32_t* words, uint8_t* frame) {
+    {
+        NativeDiagScope diag(ND_STATE);
+        ++native_calls[D3DF_D3DDevice_SetLight];
+        WriteLight<true>(words, frame + 20);
+    }
+    const uint32_t enable[] = {0x00317d81u, 1};
+    std::memcpy(frame + 4, enable, sizeof enable);
+    // A nonzero type and an assigned slot leave only this guest dirty bit.
+    NativeDiagScope diag(ND_OTHER);
+    ++native_calls[D3DF_D3DDevice_LightEnable];
+    words[0x68 / 4] |= 4;
+}
+
 extern "C" int ngb_d3d_set_light_ready(uint32_t stack) {
     if (!NativeLightTableReady()) return 0;
     uint32_t index = R32(stack + 4);
@@ -1321,6 +1412,7 @@ extern "C" void ngb_direct_park_prologue(void)
 }
 extern "C" void ngb_direct_close(void)
 {
+    ngb_scene_flush_quads();
     captured_index_stack = 0;
     compact_indices = compact_draws = 0;
     ngb_direct_index_close();

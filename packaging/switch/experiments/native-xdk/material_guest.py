@@ -45,7 +45,7 @@ def build(root, out):
     end = source.index(';out.mkdir', start)
     retained = out.parent / 'native-material-pgo'
     source = source[:start] + 'out=Path(' + repr(str(retained)) + ')' + source[end:]
-    source = source.replace('for u in (2,10,16,28,29)', 'for u in (16,28)')
+    source = source.replace('for u in (2,10,16,28,29)', 'for u in (10,16,28)')
     source = source.replace("for f in out.glob('recomp_*.s'):f.unlink()", '')
     saved = sys.argv
     try:
@@ -55,10 +55,30 @@ def build(root, out):
         sys.argv = saved
     from scene_guest import install
     install(root, out, retained)
+    from guest_cpu import link_triangle, prepare_contacts, prepare_lights, prepare_matrices, prepare_model_pool
+    digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    name = 'recomp_0010.c'
+    reference = root / 'build/switch-runtime/core-perf/opening-partition-pgo' / (name + '.o')
+    assert digest(retained / reference.name) == digest(reference), 'Contact PGO object differs'
+    contacts = prepare_contacts((retained / (name + '.gated.s')).read_text(), root / 'packaging/switch/runtime/direct')
+    assembly = out / (name + '.contact.s')
+    assembly.write_text(contacts)
+    compiler = '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc'
+    submitted = out / (name + '.contact.o')
+    subprocess.run([compiler, '-c', assembly, '-o', submitted], check=True)
+    link_triangle(root, out, submitted, out / reference.name, compiler)
+    (out / 'contact-guest.json').write_text(json.dumps({
+        'baseline_sha256': digest(reference), 'candidate_sha256': digest(out / reference.name),
+        'contact_entry': '00140AF0', 'triangle_entry': '00142910',
+        'scan_entry': '00149CB0'}, indent=2) + '\n')
+    reference = root / 'build/switch-runtime/core-perf/opening-partition-pgo/recomp_0029.c.o'
+    prepare_lights(reference, out / reference.name, '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-ld')
+    (out / 'light-guest.json').write_text(json.dumps({
+        'baseline_sha256': digest(reference), 'candidate_sha256': digest(out / reference.name),
+        'light_entry': '00317DC0'}, indent=2) + '\n')
     name = 'recomp_0028.c'
     reference = root / 'build/switch-runtime/core-perf/opening-partition-pgo' / (name + '.o')
     original = retained / (name + '.o')
-    digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     assert digest(original) == digest(reference), 'PGO reproduction differs from the shipped object'
     original_source = (retained / (name + '.gated.s')).read_text()
     source = original_source
@@ -154,6 +174,8 @@ def build(root, out):
         restored = restored.replace('ngb_reg_sub_' + address + '_reference', 'ngb_reg_sub_' + address)
     assert restored == original_source, 'native entries changed retained PGO bodies'
     assembly = out / (name + '.material.s')
+    source = prepare_matrices(source, root / 'packaging/switch/runtime/direct')
+    source = prepare_model_pool(source, root / 'packaging/switch/runtime/direct')
     assembly.write_text(mesh_asset_hooks(source) + ''.join(bridges))
     subprocess.run(['/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc', '-c', assembly,
                     '-o', out / (name + '.o')], check=True)
@@ -162,5 +184,7 @@ def build(root, out):
         'candidate_sha256': digest(out / (name + '.o')),
         'redirected_calls': [address for address, _, _, _ in redirects],
         'replaced_entries': [address for address, _ in entries],
+        'matrix_entries': ['00305950', '003059A0', '003066B0'],
+        'model_pool_entries': ['00307F40', '00307FD0'],
         'model_resource_hooks': ['0030B68E', '0030B6A9', '0030B770'],
         'all_other_assembly_unchanged': True}, indent=2) + '\n')

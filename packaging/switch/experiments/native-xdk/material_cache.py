@@ -25,6 +25,16 @@ def compatibility():
     header = 'src/d3d/gpu/shaders.h'
     bounds = 'src/d3d/vk/combat_effects.h'
     compatible = {
+        # Packed tiles, small texture sets and level-zero sampling use distinct particle keys.
+        ('4dba40514eeb9ab53a58728144197549ca9538328a992e914c14f7a1e2fa14c5',
+         '1cf78e0b3ddb558a9945a300e2b73cc3fd85e41b302391502e6655730c3a8507',
+         'f2b40f939cc85b3e431b83dca4bd9d29ddcd1618033be420989c528093f42171',
+         '3289cfe9301e18bcb90f06a8bbd90919ee7ef18c0a4836bbf8346b48d02d14cc'),
+        # Ordered mixed particles use a new fixed-vertex bit and pixel texture-slot key.
+        ('1114f511d26f2a5d0b35613160786b8ffd022fd7d1db2da915cd6051fecf2729',
+         '5fc3eea2dc3cf09cda2a1155d318f37e87fe93cba1f05e4bc49647fa6cfb7af1',
+         '06390ef70036ebea7548a479a4353b365ad511d1de8e49a8f04316c58b5298de',
+         '3289cfe9301e18bcb90f06a8bbd90919ee7ef18c0a4836bbf8346b48d02d14cc'),
         # 0.57.72 adds distinct pixel keys for vertex-colour lines, black fog and zero-alpha rejection.
         ('eaf73c90743fe2bacd2945c5cd6ed50a188e78a24a5fa350e98aed30a10ec3e1',
          'a304703cbf66f9ef9d132d1d0112c65d2e50b572f740dec9958e22ac8eb58528',

@@ -37,12 +37,18 @@ static int scene_publish(unsigned layer, uint32_t payload, const ScenePass *pass
         uint32_t link = root, slot = first + scene_stride * i;
         unsigned visited = 0;
         uint32_t *ram = (uint32_t *)ngb_fast_ram;
-        uint32_t parent;
-        while ((parent = ram[link / 4]) != 0) {
+        uint32_t parent = ram[link / 4];
+        while (parent) {
             uint32_t distance = parent - scene_pool;
             if (distance >= slot - scene_pool || distance % scene_stride || ++visited > scene_capacity)
                 goto rollback;
-            link = parent + (scene_before(order, p.key, ram[parent / 4 + 2]) ? 12 : 16);
+            // Load both child links alongside the key. The next node no
+            // longer needs a second dependent RAM access after comparing.
+            const uint32_t *node = ram + parent / 4;
+            uint32_t left = node[3], right = node[4];
+            int before = scene_before(order, p.key, node[2]);
+            link = parent + (before ? 12 : 16);
+            parent = before ? left : right;
         }
         links[i].address = link;
         if (i + 1 < count) memcpy(links[i].words, ngb_fast_ram + slot, scene_stride);

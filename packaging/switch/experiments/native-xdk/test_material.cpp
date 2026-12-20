@@ -54,8 +54,8 @@ void NativeBind(uint32_t old, uint32_t next) {
 }
 void SetDrawStream(unsigned stream, uint32_t buffer, uint32_t stride) {
     auto& slot = g_state.streams[stream];
-    if (slot.vb != buffer) native_mesh_changed |= Groups::HeaderBindings | Groups::HeaderWrite(buffer);
-    if (slot.vb != buffer || slot.stride != stride) native_mesh_changed |= Groups::Streams;
+    if (slot.vb != buffer) native_mesh_changed |= Groups::BoundHeader(stream) | Groups::HeaderWrite(buffer);
+    if (slot.vb != buffer || slot.stride != stride) native_mesh_changed |= Groups::StreamBinding(stream);
     slot = {buffer, stride};
 }
 void NativeFlush() {}
@@ -212,8 +212,19 @@ static void TestPreparedMaterial() {
         W32(stage + 4, base + 0x1d00);
         for (unsigned w = 9; w <= 17; ++w) W32(a + 4*w, 0x100 + w);
         for (unsigned w = 4; w <= 14; ++w) W32(stage + 4*w, 0x200 + w);
-        if (a >= base) mesh_assets::Register(a, base + 0x4000, static_cast<const uint32_t*>(ReadPtr(a + 32, 40)));
+        if (a >= base) mesh_assets::Register(a, base + 0x4000);
         W32(0x44b3c0, 1);
+        if (test == 0) {
+            // Two instances can refer to one registered mesh while an effect
+            // edits its blend source. Check the register the draw actually uses.
+            const uint32_t original = R32(a + 56);
+            for (uint32_t src : {0x302u, 1u, original}) {
+                W32(a + 56, src);
+                material::FixedParameters<true>(a);
+                if (R32(0x9777c8) != src || R32(kRenderState + 62 * 4) != src ||
+                    g_state.simple[0x344 / 4] != src) std::abort();
+            }
+        }
         material::Fixed<true>(a); texture(a);
         material::PrepareMesh(a, slot, [](uint32_t,uint32_t,uint32_t){ return true; });
         if (test >= 1 && test <= 10) W32(a + 4*(test + 7), R32(a + 4*(test + 7)) ^ 1);

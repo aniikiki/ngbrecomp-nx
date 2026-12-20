@@ -25,6 +25,19 @@ static int finish_disabled_lights(void)
     return 1;
 }
 
+static inline void copy_model_light(uint8_t *dst, const uint8_t *src)
+{
+    memcpy(dst, src, 16);
+    memcpy(dst + 20, src + 20, 12);
+    memset(dst + 36, 0, 12);
+    memcpy(dst + 52, src + 52, 52);
+    xmm0 = XMM_ZERO();
+    uint32_t last[2];
+    memcpy(last, src + 96, sizeof last);
+    edx = last[0];
+    ecx = last[1];
+}
+
 static void model_pack_light(void)
 {
     RECOMP_ENTRY(0x00318000u);
@@ -49,16 +62,39 @@ static void model_pack_light(void)
             }
         }
     } else {
-        memcpy(dst, src, 16);
-        memcpy(dst + 20, src + 20, 12);
-        memset(dst + 36, 0, 12);
-        memcpy(dst + 52, src + 52, 52);
-        xmm0 = XMM_ZERO();
-        edx = MEM32(record + 96);
-        ecx = MEM32(record + 100);
+        copy_model_light(dst, src);
     }
     esp += 4;
 }
+
+#ifdef NGB_NATIVE_XDK
+// Each enabled light consumes one loop poll and one pack entry. Keep both
+// calls and every stack spill. A due ticket always uses the ordinary path.
+static unsigned active_light_prefix(uint32_t **words, uint8_t **frame, const uint8_t **records)
+{
+    const uint32_t mask = ngb_poll_mask;
+    if (ngb_direct_detail_frame || ngb_pending_dpcs || (mask & (mask + 1u)) ||
+        esp < 0x0100000cu || esp > 0x04000000u - 112) return 0;
+    unsigned room = (mask - ((uint32_t)ngb_guest_polls & mask)) / 2;
+    if (room < 2) return 0;
+    const uint8_t *lights = (const uint8_t *)ngb_ram_span(0x9ac0a0u, 8 * 124);
+    uint8_t *stack = (uint8_t *)ngb_ram_span(esp - 12, 124);
+    if (!lights || !stack) return 0;
+    unsigned n = 0;
+    while (n < 8 && n < room) {
+        uint32_t enabled, type;
+        memcpy(&enabled, lights + n * 124 + 120, 4);
+        memcpy(&type, lights + n * 124, 4);
+        if (!enabled || !type) break;
+        ++n;
+    }
+    if (n < 2) return 0;
+    *words = ngb_d3d_active_lights(n, stack);
+    *frame = stack;
+    *records = lights;
+    return *words ? n : 0;
+}
+#endif
 
 int ngb_direct_model_lights(void)
 {
@@ -89,7 +125,38 @@ int ngb_direct_model_lights(void)
     mesh_poll();
     esi = 0;
     edi = 0x9ac118;
+#ifdef NGB_NATIVE_XDK
+    uint8_t *frame = NULL;
+    uint32_t *words = NULL;
+    const uint8_t *records = NULL;
+    unsigned active = active_light_prefix(&words, &frame, &records);
+#endif
     do {
+#ifdef NGB_NATIVE_XDK
+        if (esi < active) {
+            // The prefix proved both pages and both tickets for each light.
+            // Keep the entry, argument spills and update order observable.
+            mesh_poll();
+            eax = esp + 8;
+            ecx = esi;
+            const uint32_t ret = 0x00317D61u;
+            esp -= 4;
+            memcpy(frame + 8, &ret, sizeof ret);
+            RECOMP_ENTRY(0x00318000u);
+            copy_model_light(frame + 20, records + esi * 124);
+            const uint32_t args[] = {0x00317D74u, esi, eax};
+            esp -= 8;
+            memcpy(frame, args, sizeof args);
+            track_draw_call(D3DF_D3DDevice_SetLight, 1);
+            ngb_d3d_update_active_light(words + esi * 36, frame);
+            track_draw_call(D3DF_D3DDevice_SetLight, 0);
+            esp += 12;
+            eax = 0;
+            edi += 0x7c;
+            ++esi;
+            continue;
+        }
+#endif
         if (!MEM32(edi) && finish_disabled_lights()) break;
         mesh_poll();
         uint32_t enabled = 0;

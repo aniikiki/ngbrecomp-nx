@@ -19,3 +19,7 @@ unsigned ngb_start_press_count(void);
 
 unsigned ngb_pad_movie_input(int startup_logo);
 unsigned ngb_movie_skip_edges(void);
+
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+int ngb_ohci_quiet(uint64_t elapsed);
+#endif

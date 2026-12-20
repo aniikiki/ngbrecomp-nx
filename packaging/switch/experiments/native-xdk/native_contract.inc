@@ -16,13 +16,13 @@ static void NativeMeshAssetContract() {
     W32(owner + 4, block);
     W32(vertex, 0x142); W32(vertex + 24, header);
     W32(a + 4, vertex); W32(a + 8, 1); W32(a + 16, 2); W32(a + 20, 8); W32(a + 24, 128);
-    W32(a + 56, 0x302); W32(header + 4, data - 8);
+    W32(header + 4, data - 8);
     std::array<uint16_t, 64> words{};
     for (unsigned i = 0; i < words.size(); ++i) words[i] = uint16_t(i);
     std::memcpy(HostPtr(data, sizeof words), words.data(), sizeof words);
     ngb_d3d_mesh_loaded(a, owner);
     auto* mesh = mesh_assets::Find(a);
-    require(mesh && mesh->indices && mesh->fixed.blend[1] == 0x302, 1);
+    require(mesh && mesh->indices && mesh->archive == block, 1);
     auto previous = mesh->indices;
     auto live = static_cast<const uint8_t*>(ReadPtr(data, sizeof words));
     require(mesh->ResolveIndices(live, 64) == previous && previous->bounds.last == 63, 2);
@@ -33,10 +33,10 @@ static void NativeMeshAssetContract() {
     require(mesh_assets::Find(a) == mesh, 4);
     ngb_d3d_mesh_archive_released(block);
     require(!mesh_assets::Find(a) && edited->indices.back() == 91, 5);
-    W32(a + 16, 1); W32(a + 20, header); W32(header + 4, data - 12); W32(a + 56, 1);
+    W32(a + 16, 1); W32(a + 20, header); W32(header + 4, data - 12);
     ngb_d3d_mesh_loaded(a, owner);
     mesh = mesh_assets::Find(a);
-    require(mesh && mesh->indices && mesh->indices != edited && mesh->fixed.blend[1] == 1, 6);
+    require(mesh && mesh->indices && mesh->indices != edited && mesh->archive == block && mesh->indices->bounds.last == 91, 6);
     W32(a + 20, 0xff000000); // an optional unavailable resource must not fault during load
     ngb_d3d_mesh_loaded(a, owner);
     require(mesh_assets::Find(a) && !mesh_assets::Find(a)->indices, 7);
@@ -75,19 +75,27 @@ static void NativeDrawStateContract() {
     auto old_stream = g_state.streams[0];
     native_mesh_changed = 0;
     SetDrawStream(0, old_stream.vb, old_stream.stride ^ 4u);
-    if (native_mesh_changed != Groups::Streams)
+    if (native_mesh_changed != Groups::PrimaryStream)
         ngb_stop("temporary stream change was not recorded", 0);
     native_mesh_changed = 0;
     SetDrawStream(0, old_stream.vb, old_stream.stride ^ 4u);
     if (native_mesh_changed) ngb_stop("identical stream marked dirty", 0);
     SetDrawStream(0, old_stream.vb, old_stream.stride);
-    if (native_mesh_changed != Groups::Streams)
+    if (native_mesh_changed != Groups::PrimaryStream)
         ngb_stop("stream restoration was not recorded", 0);
     native_mesh_changed = 0;
     uint32_t other = old_stream.vb ? 0 : kNativeDevice;
     SetDrawStream(0, other, old_stream.stride);
-    if (native_mesh_changed != (Groups::Streams | Groups::HeaderBindings | Groups::HeaderWrite(other)))
+    if (native_mesh_changed != (Groups::PrimaryStream | Groups::PrimaryHeader | Groups::HeaderWrite(other)))
         ngb_stop("stream rebinding was not recorded", other);
+    native_mesh_changed = 0;
+    SetDrawStream(15, g_state.streams[15].vb, g_state.streams[15].stride ^ 4u);
+    if (native_mesh_changed != Groups::Streams)
+        ngb_stop("secondary stream was not recorded", 15);
+    SetDrawStream(0, old_stream.vb, old_stream.stride);
+    if ((native_mesh_changed & (Groups::Streams | Groups::PrimaryStream)) !=
+        (Groups::Streams | Groups::PrimaryStream))
+        ngb_stop("interleaved stream changes lost", 0);
     g_state = std::move(saved);
     native_mesh_changed = pending;
 }

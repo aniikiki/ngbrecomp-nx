@@ -120,8 +120,33 @@ struct Cmd {
     Op op;
     CombatEffect effect = CombatEffect::None;
     DrawState state = DrawState::Scene;
+    uint8_t bindings = 0;
     uint32_t a = 0, b = 0, c = 0, d = 0;
-    float f = 0;
+    union { float f = 0; uint32_t stride; };
+#ifdef NGB_DIRECT3D
+    // State commands reserve a and b for the two shader indices. Keep
+    // individual slot-zero changes in the other three payload words.
+    static constexpr uint8_t Texture0 = 1, Stream0 = 2;
+    void CaptureBindings(State& sent, const State& now, uint32_t changed) {
+        if ((changed & (PreparedState::PrimaryTexture | PreparedState::TexturesAndPalettes)) ==
+            PreparedState::PrimaryTexture && sent.textures[0] != now.textures[0]) {
+            bindings |= Texture0;
+            c = sent.textures[0] = now.textures[0];
+        }
+        if ((changed & (PreparedState::PrimaryStream | PreparedState::Streams)) ==
+            PreparedState::PrimaryStream && (sent.streams[0].vb != now.streams[0].vb ||
+                                              sent.streams[0].stride != now.streams[0].stride)) {
+            bindings |= Stream0;
+            sent.streams[0] = now.streams[0];
+            d = now.streams[0].vb;
+            stride = now.streams[0].stride;
+        }
+    }
+    void ApplyBindings(State& target) const {
+        if (bindings & Texture0) target.textures[0] = c;
+        if (bindings & Stream0) target.streams[0] = {d, stride};
+    }
+#endif
     uint32_t data = 0, size = 0;   // bytes in Batch::bytes
     int32_t vs = -1, ps = -1;      // index in Batch::vs / ps: the shader changed
     int32_t quick = -1;            // index in Batch::quick: the frame's quick menu
@@ -238,7 +263,10 @@ constexpr auto StateRanges() {
         simple(kMDepthClipControl, kMDepthClipControl),
         simple(kMPsFinalConstant0, kMPsInputTexture),
 #ifdef NGB_DIRECT3D
-        Range{offsetof(State, rs), sizeof(State::rs)},
+        // SyncDeferred translates the lower indices into simple methods.
+        // Only the deferred and complex banks live in rs.
+        Range{offsetof(State, rs) + kRsDeferredFirst * sizeof(uint32_t),
+              sizeof(State::rs) - kRsDeferredFirst * sizeof(uint32_t)},
 #else
         Range{offsetof(State, rs), offsetof(State, index_buffer) - offsetof(State, rs)},          // render states, textures, the streams
 #endif
@@ -272,7 +300,7 @@ static_assert(kInstanceFactor.off >= kStateRanges[6].off &&
               kInstanceFactor.off + kInstanceFactor.len <= kStateRanges[6].off + kStateRanges[6].len);
 static_assert(kInstanceWorld.off == kStateRanges[11].off && kInstanceWorld.len <= kStateRanges[11].len);
 static_assert(kStateRanges.size() == 21 &&
-              kStateRanges[6].off == offsetof(State, rs) &&
+              kStateRanges[6].off == offsetof(State, rs) + kRsDeferredFirst * sizeof(uint32_t) &&
               kStateRanges[6].off + kStateRanges[6].len == kStateRanges[15].off &&
               kStateRanges[18].off + kStateRanges[18].len == kStateRanges[19].off &&
               kStateRanges[19].off + kStateRanges[19].len == kStateRanges[20].off &&
@@ -394,22 +422,50 @@ public:
     bool Init(uint32_t width, uint32_t height) override { return inner_->Init(width, height); }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, const IndexBounds*, CombatEffect effect) override {
+        std::lock_guard lock(cap_);
         RecordDraw(s, prim, start, count, indices, {0, ~0u}, effect);
     }
     void DrawPrepared(const State& s, uint32_t prim, uint32_t start, uint32_t count,
                       const uint8_t* indices, PreparedState changes, CombatEffect effect) override {
+        std::lock_guard lock(cap_);
         RecordDraw(s, prim, start, count, indices, changes, effect);
     }
 #ifdef NGB_DIRECT3D
+    void RecordOrderedQuads(State& s, std::span<const OrderedParticleQuad> quads, PreparedState changes) override {
+        std::lock_guard lock(cap_);
+        for (const auto& q : quads) {
+            q.Apply(s);
+            const auto* indices = reinterpret_cast<const uint8_t*>(q.indices.data());
+            if (&q != quads.data() && last_state_ == DrawState::Particles && !cur_->cmds.empty() &&
+                cur_->cmds.back().op == Op::Billboards && !header_has_up_ && header_batch_ == cur_->id &&
+                changes.revision && fixed_revision_ + 1 == changes.revision && CanInstanceBillboards(s, false)) {
+                // No game code can write a header or issue another command between
+                // these inputs. Capture newly selected resources and their lifetimes.
+                if (stream_headers_[0].key != q.stream.vb) SendHeader(q.stream.vb, stream_headers_[0]);
+                if (texture_headers_[0].key != q.texture) {
+                    if (q.texture) SendHeader(q.texture, texture_headers_[0]);
+                    else texture_headers_[0] = {};
+                }
+                header_mask_ |= PreparedState::HeaderWrite(q.stream.vb) | PreparedState::HeaderWrite(q.texture);
+                FlushHeaders();
+                SendPeek(s);
+                auto& sent = recorded_[size_t(DrawState::Particles)].value;
+                q.Apply(sent);
+                RememberEffectChanges(changes, DrawState::Particles);
+                AppendParticleStrip(q.stream, q.texture, ParticleMesh(indices, 4), q.instance);
+            } else RecordDraw(s, 6, 0, 4, indices, changes, CombatEffect::None);
+            if (changes.revision) ++changes.revision;
+        }
+    }
     void DrawSnapshot(const State& s, uint32_t prim, uint32_t start, const std::shared_ptr<const IndexSnapshot>& indices,
                       PreparedState changes, CombatEffect effect) override {
+        std::lock_guard lock(cap_);
         RecordDraw(s, prim, start, indices->count(), indices->data(), changes, effect, indices);
     }
 #endif
     void RecordDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count,
                     const uint8_t* indices, PreparedState changes, CombatEffect effect,
                     const std::shared_ptr<const IndexSnapshot>& immutable = {}) {
-        std::lock_guard lock(cap_);
 #ifdef NGB_DIRECT3D
         const bool segment = (prim == 2 || prim == 4) && count == 2 && !indices;
         if (thread_ && segment && !start && !recording_visibility_ &&
@@ -461,6 +517,11 @@ public:
             if (immutable) {
                 c.d = 2;
                 c.size = RetainIndices(immutable);
+            } else if (thread_ && changes.mesh_slot && changes.mesh_slot <= std::size(worker_indices_) &&
+                       prim == 6 && !start && count >= 64 && count <= 2048) {
+                c.d = 3;
+                c.size = changes.mesh_slot - 1;
+                c.data = Put(indices, size_t(count) * 2);
             } else if (CaptureIndices(indices, count, c.size)) c.d = 2;
             else
 #endif
@@ -668,6 +729,19 @@ private:
 #ifdef NGB_DIRECT3D
     // Both model archives and live index buffers can submit the same mesh
     // several times per batch. A table collision merely adds another reference.
+    // Accessed exclusively during playback. Slot reuse, recycled addresses and
+    // guest writes all require the same full comparison against the batch copy.
+    const std::shared_ptr<const IndexSnapshot>& PlaybackIndices(unsigned slot, const uint8_t* data, unsigned count) {
+        auto& saved = worker_indices_[slot];
+        const size_t bytes = size_t(count) * 2;
+        if (!saved || saved->count() != count || !EqualBytes(saved->data(), data, bytes)) {
+            std::vector<uint16_t> copy(count);
+            std::memcpy(copy.data(), data, bytes);
+            saved = std::make_shared<IndexSnapshot>(std::move(copy));
+        }
+        return saved;
+    }
+
     uint32_t RetainIndices(const std::shared_ptr<const IndexSnapshot>& snapshot) {
         auto& slot = index_positions_[snapshot->id % std::size(index_positions_)];
         if (slot.snapshot != snapshot->id || slot.batch != cur_->id) {
@@ -699,7 +773,7 @@ private:
         index_victim_[set] = way ^ 1;
         auto& slot = ways[way];
         const size_t bytes = size_t(count) * 2;
-        if (slot.snapshot && !std::memcmp(slot.snapshot->data(), src, bytes)) {
+        if (slot.snapshot && EqualBytes(slot.snapshot->data(), src, bytes)) {
             ++index_hits_;
         } else {
             std::vector<uint16_t> copy(count);
@@ -738,7 +812,11 @@ private:
         if (kind != DrawState::Particles && (changes.changed & PreparedState::InstanceValues) &&
             (std::memcmp(sent + kInstanceFactor.off, now + kInstanceFactor.off, kInstanceFactor.len) ||
              std::memcmp(sent + kInstanceWorld.off, now + kInstanceWorld.off, kInstanceWorld.len))) return false;
-        uint32_t ranges = changes.changed & ((1u << kStateRanges.size()) - 1);
+        if ((changes.changed & PreparedState::PrimaryTexture) && record.value.textures[0] != s.textures[0])
+            return false;
+        if ((changes.changed & PreparedState::PrimaryStream) &&
+            std::memcmp(&record.value.streams[0], &s.streams[0], sizeof(State::Stream))) return false;
+        uint32_t ranges = PreparedState::FullRanges(changes.changed) & ((1u << kStateRanges.size()) - 1);
         while (ranges) {
             const Range r = kStateRanges[__builtin_ctz(ranges)];
             if (std::memcmp(sent + r.off, now + r.off, r.len)) return false;
@@ -751,10 +829,14 @@ private:
         SendPeek(s);
         captured_inputs = true;
         if (header_has_up_ || cur_->HasHeaderBoundary() || before != cur_->cmds.size()) return false;
+        RememberEffectChanges(changes, kind);
+        return true;
+    }
+
+    void RememberEffectChanges(PreparedState changes, DrawState kind) {
         fixed_revision_ = changes.revision;
         for (size_t i = 0; i < pending_changes_.size(); ++i)
             if (i != size_t(kind)) pending_changes_[i] |= changes.changed;
-        return true;
     }
 
     // Fixed-function UP draws consume only stream zero. Snapshot the two
@@ -885,31 +967,31 @@ private:
                              const std::shared_ptr<const IndexSnapshot>& immutable) {
         // Replay restores these four values for each run/instance. Keeping them
         // out of state deltas also handles a one-particle run between two lines.
-        const ParticleIndices mesh = immutable && ngb_scene_enabled
+        const bool local_quad = immutable && count == 4 && immutable->bounds.last < 4;
+        const ParticleIndices mesh = immutable && ngb_scene_enabled && !local_quad
             ? ParticleIndices{0, count, immutable->bounds, 0, 1 + RetainIndices(immutable)}
             : ParticleMesh(indices, count);
         const BillboardInstance instance{s.transforms[256], s.rs[kRsTextureFactor]};
         State& sent = recorded_[size_t(DrawState::Particles)].value;
         instance.Apply(sent);
         if (sent.streams[0].vb != s.streams[0].vb)
-            changes.changed |= PreparedState::HeaderBindings | PreparedState::HeaderWrite(s.streams[0].vb);
+            changes.changed |= PreparedState::PrimaryHeader | PreparedState::HeaderWrite(s.streams[0].vb);
         if (sent.textures[0] != s.textures[0])
-            changes.changed |= PreparedState::HeaderBindings | PreparedState::HeaderWrite(s.textures[0]);
+            changes.changed |= PreparedState::PrimaryHeader | PreparedState::HeaderWrite(s.textures[0]);
         sent.streams[0] = s.streams[0];
         sent.textures[0] = s.textures[0];
         bool captured_inputs = false;
-        if (!cur_->cmds.empty() && cur_->cmds.back().op == Op::Billboards) {
-            auto& run = cur_->strips.back();
-            if (run.count < kBillboardsPerDraw && run.texture == s.textures[0] && run.stream.vb == s.streams[0].vb &&
-                run.stream.stride == s.streams[0].stride && run.indices.Same(mesh) &&
-                ContinueEffect(s, count, changes, DrawState::Particles, captured_inputs)) {
-                cur_->billboards.push_back(instance);
-                ++run.count;
-                if (cur_->billboards.size() >= kBatchCommands) Submit();
-                return;
-            }
-        }
-        SendState(s, count, changes, DrawState::Particles, captured_inputs);
+        // The strip owns its texture, stream and indices. A different mesh can
+        // therefore continue the same ordered command if its shared state and
+        // resource headers still match. Start a new strip below for its bindings.
+        if (cur_->cmds.empty() || cur_->cmds.back().op != Op::Billboards ||
+            !ContinueEffect(s, count, changes, DrawState::Particles, captured_inputs))
+            SendState(s, count, changes, DrawState::Particles, captured_inputs);
+        AppendParticleStrip(s.streams[0], s.textures[0], mesh, instance);
+    }
+
+    void AppendParticleStrip(State::Stream stream, uint32_t texture, const ParticleIndices& mesh,
+                             const BillboardInstance& instance) {
         auto& commands = cur_->cmds;
         auto& strips = cur_->strips;
         if (commands.empty() || commands.back().op != Op::Billboards || cur_->HasHeaderBoundary()) {
@@ -919,11 +1001,10 @@ private:
             commands.push_back(batch);
         }
         auto& batch = commands.back();
-        const auto stream = s.streams[0];
         if (!batch.c || strips.back().count == kBillboardsPerDraw ||
-            strips.back().texture != s.textures[0] || strips.back().stream.vb != stream.vb ||
+            strips.back().texture != texture || strips.back().stream.vb != stream.vb ||
             strips.back().stream.stride != stream.stride || !strips.back().indices.Same(mesh)) {
-            strips.push_back({stream, s.textures[0], uint32_t(cur_->billboards.size()), 0, mesh});
+            strips.push_back({stream, texture, uint32_t(cur_->billboards.size()), 0, mesh});
             ++batch.c;
         }
         cur_->billboards.push_back(instance);
@@ -942,50 +1023,80 @@ private:
     // a header as it is now, to the renderer's copies when it changed since it was last sent
     uint64_t ResourceBatch(uint32_t resource) {
         if (!resource) return 0;
+#ifdef NGB_DIRECT3D
         uint64_t id = 0;
-        auto take = [&](const auto& map, uint32_t key) {
-            auto i = map.find(key); if (i != map.end()) id = std::max(id, i->second);
+        auto take = [&](uint32_t header) {
+            auto i = sent_headers_.find(header);
+            if (i != sent_headers_.end()) id = std::max(id, i->second.last_use);
         };
-        take(resource_batches_, resource);
-        take(data_batches_, kernel::R32(resource + 4) & 0x0fffffffu);
+        take(resource);
+        auto data = data_batches_.find(kernel::R32(resource + 4) & 0x0fffffffu);
+        if (data != data_batches_.end()) id = std::max(id, data->second);
         if ((kernel::R32(resource) & 0x70000) == 0x50000) {
-            uint32_t parent = kernel::R32(resource + 20);
-            if (parent) take(resource_batches_, parent);
+            if (uint32_t parent = kernel::R32(resource + 20)) take(parent);
         }
         return id;
+#else
+        return 0;
+#endif
     }
-    struct SentHeader {
-        HeaderCopy copy{};
 #ifdef NGB_DIRECT3D
+    // Producer-side entries never move on rehash. Last use includes
+    // aliases, even when this header has no current descriptor snapshot.
+    struct SentHeader {
+        struct { uint32_t w[5]; } copy{};
         bool captured = false;
         uint64_t batch = 0;
         uint32_t data = 0, parent = 0;
-        // Entries in the lifetime maps are never erased. Their addresses
-        // stay valid across rehash, including for resources that share data.
-        uint64_t *header_use = nullptr, *data_use = nullptr, *parent_use = nullptr;
-#endif
+        uint64_t last_use = 0;
+        uint64_t *data_use = nullptr, *parent_use = nullptr;
     };
+    static_assert(sizeof(SentHeader) == 64);
+#else
+    struct SentHeader { HeaderCopy copy{}; };
+#endif
     struct Recent {
         uint32_t key = 0;
         SentHeader* entry = nullptr;
     };
-    std::array<Recent, 512> recent_{};
+    // Materials alternate between several colliding headers. Keep their
+    // map pointers together. A hit still reads the live guest descriptor.
+    struct alignas(64) HeaderSet { Recent slots[4]; };
+    std::array<HeaderSet, 256> recent_{};
     Recent& RecentHeader(uint32_t header) {
-        auto& slot = recent_[((header >> 4) ^ (header >> 13) ^ (header >> 21)) & (recent_.size() - 1)];
-        if (slot.key != header) slot = {header, &sent_headers_[header]};
-        return slot;
+        const auto hash = (header >> 4) ^ (header >> 13) ^ (header >> 21);
+        auto& slots = recent_[hash & (recent_.size() - 1)].slots;
+        if (slots[0].key == header) return slots[0];
+        if (slots[1].key == header) return slots[1];
+        if (slots[2].key == header) return slots[2];
+        if (slots[3].key == header) return slots[3];
+        slots[3] = slots[2];
+        slots[2] = slots[1];
+        slots[1] = slots[0];
+        slots[0] = {header, &sent_headers_[header]};
+        return slots[0];
     }
 #ifdef NGB_DIRECT3D
     Recent texture_headers_[4]{}, palette_headers_[4]{}, stream_headers_[16]{}, target_headers_[2]{};
-    bool primary_headers_only_ = false;
+    bool primary_textures_only_ = false;
+    bool primary_stream_only_ = false;
 
     // Capture the fields used by a draw. The guest's external and binding
     // reference counts and its last-use stamp change on ordinary rebinds.
     // They remain live in guest memory and never change a GPU descriptor.
-    static HeaderCopy DrawHeader(uint32_t header, uint32_t& parent) {
+    // A stream needs the common word to select the UP path. For an
+    // ordinary page keep the adjacent data word from that same load.
+    struct StreamPrefix { uint32_t common, data; };
+    static_assert(sizeof(StreamPrefix) == 8);
+    static HeaderCopy DrawHeader(uint32_t header, uint32_t& parent, const StreamPrefix* prefix = nullptr) {
         HeaderCopy now{};
-        const auto* page = static_cast<const uint8_t*>(kernel::ReadPage(header, 24));
-        std::memcpy(now.w, page ? page : kernel::ReadPtr(header, 8), 8);
+        const uint8_t* page = nullptr;
+        if (prefix) {
+            std::memcpy(now.w, prefix, 8);
+        } else {
+            page = static_cast<const uint8_t*>(kernel::ReadPage(header, 24));
+            std::memcpy(now.w, page ? page : kernel::ReadPtr(header, 8), 8);
+        }
         now.w[0] &= ~0x0078ffffu;
         const uint32_t type = now.w[0] & 0x70000;
         if (type >= 0x20000 && type != 0x30000)
@@ -1005,7 +1116,11 @@ private:
     void SendHeader(uint32_t header) {
         if (header) SendHeader(header, RecentHeader(header));
     }
+#ifdef NGB_DIRECT3D
+    void SendHeader(uint32_t header, Recent& r, const StreamPrefix* prefix = nullptr) {
+#else
     void SendHeader(uint32_t header, Recent& r) {
+#endif
         if (r.key != header) r = RecentHeader(header);
         auto& sent = *r.entry;
 #ifndef NGB_DIRECT3D
@@ -1018,26 +1133,30 @@ private:
         if (!std::memcmp(sent.copy.w, now.w, sizeof now.w)) return;
 #else
         uint32_t parent;
-        HeaderCopy now = DrawHeader(header, parent);
+        HeaderCopy now = DrawHeader(header, parent, prefix);
+        // The copied descriptor and the lifetime maps are independent. A
+        // parent-only change must still refresh the lifetime of the alias.
+        const bool same = sent.captured && SameRecord<sizeof now.w>(now.w, sent.copy.w);
+        if (same && sent.batch == cur_->id && sent.parent == parent &&
+            sent.data == (now.w[1] & 0x0fffffffu)) return;
         if (ngb_d3d_native_enabled()) {
             const uint32_t data = now.w[1] & 0x0fffffffu;
             // The maps retain the last batch using each alias. A model can
             // bind the same backing store many times inside one batch.
             if (sent.batch != cur_->id || sent.data != data || sent.parent != parent) {
-                if (!sent.header_use) sent.header_use = &resource_batches_[header];
                 if (!sent.data_use || sent.data != data) sent.data_use = &data_batches_[data];
-                if (sent.parent != parent) sent.parent_use = parent ? &resource_batches_[parent] : nullptr;
-                *sent.header_use = *sent.data_use = cur_->id;
+                if (sent.parent != parent) sent.parent_use = parent ? &sent_headers_[parent].last_use : nullptr;
+                sent.last_use = *sent.data_use = cur_->id;
                 if (sent.parent_use) *sent.parent_use = cur_->id;
                 sent.batch = cur_->id;
                 sent.data = data;
                 sent.parent = parent;
             }
         }
-        if (sent.captured && !std::memcmp(sent.copy.w, now.w, sizeof now.w)) return;
+        if (same) return;
         sent.captured = true;
 #endif
-        sent.copy = now;
+        std::memcpy(sent.copy.w, now.w, sizeof now.w);
         HeaderSend h{header, {}};
         std::memcpy(h.w, now.w, sizeof h.w);
         cur_->headers.push_back(h);
@@ -1048,7 +1167,16 @@ private:
         HeaderSend h{header, {}};
         std::memcpy(h.w, kernel::HostPtr(header), 12);
         h.data = int32_t(Put(kernel::HostPtr(h.w[1]), bytes));
-        *RecentHeader(header).entry = {};   // always sent: its vertices are new
+        auto& slot = *RecentHeader(header).entry;
+#ifdef NGB_DIRECT3D
+        // Sending UP vertices invalidates the capture, but the same
+        // resource may still have users in a pending batch.
+        auto id = slot.last_use;
+        slot = {};
+        slot.last_use = id;
+#else
+        slot = {};
+#endif
         cur_->headers.push_back(h);
     }
     // Header payloads live in their batch. The boundary keeps repeated binds
@@ -1080,7 +1208,7 @@ private:
         const bool lines = kind == DrawState::Lines;
         const bool full = header_batch_ != cur_->id || (changed & PreparedState::ResourceHeaders);
         if (!full && !header_has_up_ && lines == header_inline_lines_ &&
-            !(changed & (PreparedState::HeaderBindings | header_mask_))) {
+            !(changed & (PreparedState::HeaderBindings | PreparedState::PrimaryHeader | header_mask_))) {
             if (verify) VerifyDrawHeaders(s, lines);
             return;
         }
@@ -1088,52 +1216,63 @@ private:
         header_inline_lines_ = lines;
         header_has_up_ = false;
         header_mask_ = 0;
-        auto capture = [&](uint32_t h, Recent& recent) {
+        auto capture = [&](uint32_t h, Recent& recent, const StreamPrefix* prefix = nullptr) {
             if (!h) { recent = {}; return; }
             const uint32_t bit = PreparedState::HeaderWrite(h);
             header_mask_ |= bit;
             if (full || (changed & bit) || recent.key != h || recent.entry->batch != cur_->id)
-                SendHeader(h, recent);
+                SendHeader(h, recent, prefix);
             else if (verify) VerifyPreparedHeader(h);
         };
-        // Most models bind only stage and stream zero. Recheck the extent on
-        // every binding change. Dropping old slots must invalidate their last
-        // snapshot, even if the game reuses the very same header afterwards.
+        // Rebinding slot zero cannot bring a secondary slot into use.
+        // Multiple textures are common even on single-stream meshes.
         if (full || (changed & PreparedState::HeaderBindings)) {
             static constexpr std::array<State::Stream, 15> empty_streams{};
             static_assert(empty_streams.size() + 1 == std::tuple_size_v<decltype(s.streams)>);
-            const bool primary = !(s.textures[1] | s.textures[2] | s.textures[3] |
-                                   s.palettes[1] | s.palettes[2] | s.palettes[3]) &&
-                !std::memcmp(s.streams.data() + 1, empty_streams.data(), sizeof empty_streams);
-            if (primary && !primary_headers_only_) {
+            const bool primary_textures = !(s.textures[1] | s.textures[2] | s.textures[3] |
+                                            s.palettes[1] | s.palettes[2] | s.palettes[3]);
+            const bool primary_stream = SameRecord<sizeof empty_streams>(s.streams.data() + 1, empty_streams.data());
+            if (primary_textures && !primary_textures_only_) {
                 std::fill(std::begin(texture_headers_) + 1, std::end(texture_headers_), Recent{});
                 std::fill(std::begin(palette_headers_) + 1, std::end(palette_headers_), Recent{});
-                std::fill(std::begin(stream_headers_) + 1, std::end(stream_headers_), Recent{});
             }
-            primary_headers_only_ = primary;
+            if (primary_stream && !primary_stream_only_)
+                std::fill(std::begin(stream_headers_) + 1, std::end(stream_headers_), Recent{});
+            primary_textures_only_ = primary_textures;
+            primary_stream_only_ = primary_stream;
         }
-        const size_t texture_count = primary_headers_only_ ? 1 : s.textures.size();
-        const size_t stream_count = primary_headers_only_ ? 1 : s.streams.size();
+        const size_t texture_count = primary_textures_only_ ? 1 : s.textures.size();
+        const size_t stream_count = primary_stream_only_ ? 1 : s.streams.size();
         for (size_t i = 0; i < texture_count; ++i) {
             capture(s.textures[i], texture_headers_[i]);
             capture(s.palettes[i], palette_headers_[i]);
         }
         for (size_t i = 0; i < stream_count; ++i) {
             const auto& stream = s.streams[i];
-            if (stream.vb && (kernel::R32(stream.vb) & 0x80000000u)) {
+            if (!stream.vb) {
+                stream_headers_[i] = {};
+                continue;
+            }
+            StreamPrefix prefix;
+            const void* page = kernel::ReadPage(stream.vb, sizeof prefix);
+            if (page) std::memcpy(&prefix, page, sizeof prefix);
+            else prefix.common = kernel::R32(stream.vb);
+            if (prefix.common & 0x80000000u) {
                 stream_headers_[i] = {};
                 // The line command owns this draw's endpoints, even on the direct append path.
                 if (lines && !i) continue;
                 header_has_up_ = true;
                 SendUpHeader(stream.vb, vertices * stream.stride);
-            } else capture(stream.vb, stream_headers_[i]);
+            } else capture(stream.vb, stream_headers_[i], page ? &prefix : nullptr);
         }
         capture(s.rt.header, target_headers_[0]);
         capture(s.zs.header, target_headers_[1]);
         FlushHeaders();
-        if (verify && primary_headers_only_) {
+        if (verify && primary_textures_only_) {
             for (size_t i = 1; i < s.textures.size(); ++i)
                 if (s.textures[i] || s.palettes[i]) ngb_stop("unrecorded secondary texture or palette", uint32_t(i));
+        }
+        if (verify && primary_stream_only_) {
             for (size_t i = 1; i < s.streams.size(); ++i)
                 if (s.streams[i].vb) ngb_stop("unrecorded secondary stream", uint32_t(i));
         }
@@ -1156,26 +1295,79 @@ private:
 
     // a field of the state as the renderer has it, when it differs from what was sent
     void WriteDelta(uint8_t* sent, size_t off, const uint8_t* now, size_t bytes) {
-        std::memcpy(sent + off, now + off, bytes);
         const uint32_t head[] = {uint32_t(off), uint32_t(bytes)};
         size_t at = cur_->bytes.size();
         cur_->bytes.resize(at + sizeof(head) + bytes);
         std::memcpy(cur_->bytes.data() + at, head, sizeof(head));
-        std::memcpy(cur_->bytes.data() + at + sizeof(head), now + off, bytes);
+        auto* payload = cur_->bytes.data() + at + sizeof(head);
+#if defined(NGB_DIRECT3D) && defined(__aarch64__)
+        // Most deltas are one line. Feed the recorder and batch from the
+        // same loads, even when the batch payload isn't vector aligned.
+        if (bytes == 128) {
+            auto low = vld1q_u8_x4(now + off);
+            auto high = vld1q_u8_x4(now + off + 64);
+            vst1q_u8_x4(sent + off, low);
+            vst1q_u8_x4(sent + off + 64, high);
+            vst1q_u8_x4(payload, low);
+            vst1q_u8_x4(payload + 64, high);
+            return;
+        }
+        if (bytes == 64) {
+            auto line = vld1q_u8_x4(now + off);
+            vst1q_u8_x4(sent + off, line);
+            vst1q_u8_x4(payload, line);
+            return;
+        }
+        if (bytes == 32) {
+            auto pair = vld1q_u8_x2(now + off);
+            vst1q_u8_x2(sent + off, pair);
+            vst1q_u8_x2(payload, pair);
+            return;
+        }
+        if (bytes == 16) {
+            auto v = vld1q_u8(now + off);
+            vst1q_u8(sent + off, v);
+            vst1q_u8(payload, v);
+            return;
+        }
+#endif
+        std::memcpy(sent + off, now + off, bytes);
+        std::memcpy(payload, now + off, bytes);
     }
+
+#if defined(NGB_DIRECT3D) && defined(__aarch64__)
+    void EmitGroups(uint8_t* sent, const uint8_t* now, size_t off, unsigned mask, size_t group) {
+        while (mask) {
+            unsigned first = __builtin_ctz(mask);
+            unsigned last = first + __builtin_ctz(~(mask >> first));
+            size_t begin = first * kPiece;
+            WriteDelta(sent, off + begin, now, std::min(group, last * kPiece) - begin);
+            mask &= ~((1u << last) - 1);
+        }
+    }
+#endif
 
     void SendRange(uint8_t* sent, const uint8_t* now, Range range) {
         size_t off = range.off, end = off + range.len;
         while (off < end) {
             size_t group = std::min(end - off, 4 * kPiece);
-            if (group > kPiece && !std::memcmp(sent + off, now + off, group)) {
+#if defined(NGB_DIRECT3D) && defined(__aarch64__)
+            static_assert(kPiece == 64);
+            if (group >= kPiece) {
+                unsigned mask = ChangedLines(sent + off, now + off, group);
+                EmitGroups(sent, now, off, mask, group);
+                off += group;
+                continue;
+            }
+#endif
+            if (group > kPiece && EqualBytes(sent + off, now + off, group)) {
                 off += group;
                 continue;
             }
             size_t limit = off + group, first = off;
             while (off < limit) {
                 size_t n = std::min(limit - off, kPiece);
-                if (!std::memcmp(sent + off, now + off, n)) {
+                if (EqualBytes(sent + off, now + off, n)) {
                     if (first < off) WriteDelta(sent, first, now, off - first);
                     first = off + n;
                 }
@@ -1186,28 +1378,49 @@ private:
     }
 
 #ifdef NGB_DIRECT3D
+    // Give comparisons of fixed state fields a constant size. For two
+    // pieces there are just three possible nonempty runs. Preserve the
+    // same offsets and lengths as the general recorder, including tails.
+    template<size_t Bytes>
+    void SendSizedRange(uint8_t* sent, const uint8_t* now, size_t off) {
+        if constexpr (Bytes <= kPiece) {
+            if (!EqualBytes(sent + off, now + off, Bytes)) WriteDelta(sent, off, now, Bytes);
+#if defined(__aarch64__)
+        } else if constexpr (Bytes <= 2 * kPiece) {
+            constexpr size_t tail = Bytes - kPiece;
+            const bool first = !EqualBytes(sent + off, now + off, kPiece);
+            const bool second = !EqualBytes(sent + off + kPiece, now + off + kPiece, tail);
+            if (first) WriteDelta(sent, off, now, second ? Bytes : kPiece);
+            else if (second) WriteDelta(sent, off + kPiece, now, tail);
+        } else if constexpr (Bytes <= 4 * kPiece) {
+            unsigned mask = ChangedLines(sent + off, now + off, Bytes);
+            EmitGroups(sent, now, off, mask, Bytes);
+#endif
+        } else {
+            SendRange(sent, now, {off, Bytes});
+        }
+    }
+
     template<size_t I>
     void SendFixedRange(uint8_t* sent, const uint8_t* now, uint32_t changed) {
         constexpr Range r = kStateRanges[I];
-        const auto* previous = sent + r.off;
-        if (!(changed & (1u << I))) return;
-        // These fixed-size comparisons fold to direct loads for small fields.
-        // Keep the original delta layout on changes, including its group boundaries.
-        if (!std::memcmp(previous, now + r.off, r.len)) return;
-        if constexpr (r.len <= kPiece) WriteDelta(sent, r.off, now, r.len);
-        else SendRange(sent, now, r);
+        if (changed & (1u << I)) SendSizedRange<r.len>(sent, now, r.off);
     }
+
     void VerifyFixedRanges(const uint8_t* sent, const uint8_t* now, uint32_t changed) const {
+        const auto ranges = PreparedState::FullRanges(changed);
         for (size_t i = 0; i < kStateRanges.size(); ++i) {
             const auto& r = kStateRanges[i];
-            if (changed & (1u << i)) continue;
+            if (ranges & (1u << i)) continue;
             if ((changed & PreparedState::InstanceValues) && (i == 6 || i == 11)) {
                 const auto field = i == 6 ? kInstanceFactor : kInstanceWorld;
                 const size_t end = field.off + field.len;
                 if (!std::memcmp(sent + r.off, now + r.off, field.off - r.off) &&
                     !std::memcmp(sent + end, now + end, r.off + r.len - end)) continue;
             }
-            if (std::memcmp(sent + r.off, now + r.off, r.len))
+            const size_t prefix = (i == 19 && (changed & PreparedState::PrimaryTexture)) ? sizeof(uint32_t) :
+                                  (i == 20 && (changed & PreparedState::PrimaryStream)) ? sizeof(State::Stream) : 0;
+            if (std::memcmp(sent + r.off + prefix, now + r.off + prefix, r.len - prefix))
                 ngb_stop("native mesh recorder missed state change", uint32_t(i));
         }
     }
@@ -1226,14 +1439,13 @@ private:
     // vertices: how many a non-indexed draw reads (a DrawVerticesUP's to copy)
     void SendState(const State& s, uint32_t vertices, PreparedState changes = {0, ~0u},
                    DrawState kind = DrawState::Scene, bool captured_inputs = false) {
-        title_ = std::this_thread::get_id();
-        last_state_ = kind;
         auto& record = recorded_[size_t(kind)];
         auto* sent = reinterpret_cast<uint8_t*>(&record.value);
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
 #ifdef NGB_DIRECT3D
         uint32_t changed = ~0u;
-        if (changes.revision && fixed_source_ == &s && changes.revision == fixed_revision_ + 1)
+        const bool consecutive = changes.revision && fixed_source_ == &s && changes.revision == fixed_revision_ + 1;
+        if (consecutive)
             changed = changes.changed;
         fixed_source_ = changes.revision ? &s : nullptr;
         fixed_revision_ = changes.revision;
@@ -1264,8 +1476,12 @@ private:
         c.state = kind;
         size_t first = cur_->bytes.size();
 #ifdef NGB_DIRECT3D
-        if (fixed_changes & ((1u << kStateRanges.size()) - 1))
-            SendFixedRanges(sent, now, std::make_index_sequence<kStateRanges.size()>{}, fixed_changes);
+        const uint32_t ranges = PreparedState::FullRanges(fixed_changes);
+        if (ranges & ((1u << kStateRanges.size()) - 1))
+            SendFixedRanges(sent, now, std::make_index_sequence<kStateRanges.size()>{}, ranges);
+        // A full bank write by any intervening draw takes precedence. Strip
+        // commands already carry both bindings and update their own mirror.
+        if (kind != DrawState::Particles) c.CaptureBindings(record.value, s, fixed_changes);
         if ((fixed_changes & PreparedState::InstanceValues) && kind != DrawState::Particles) {
             if (!(fixed_changes & PreparedState::RenderStates))
                 SendInstanceField<kInstanceFactor.off, kInstanceFactor.len>(sent, now);
@@ -1294,11 +1510,21 @@ private:
         record.constants_source = &s;
         record.constants_revision = s.constants_revision;
         if (!s.lights_revision || &s != record.light_source || s.lights_revision != record.value.lights_revision) {
-            SendRange(sent, now, {At(s, &s.lights), sizeof(s.lights)});
+            // A different command kind has its own recording. Its previous
+            // light values may predate the producer's latest set of writes.
+            size_t bytes = sizeof(s.lights);
+            if (consecutive && last_state_ == kind && &s == record.light_source &&
+                s.lights_revision && record.value.lights_revision &&
+                changes.light_end && changes.light_end < s.lights.size())
+                bytes = changes.light_end * sizeof(s.lights[0]);
+            SendRange(sent, now, {At(s, &s.lights), bytes});
+            if (verify && record.value.lights != s.lights)
+                ngb_stop("native mesh recorder missed light change", changes.light_end);
             record.value.lights_revision = s.lights_revision;
             record.light_source = &s;
         }
 #endif
+        last_state_ = kind;
         if (s.vs.get() != record.value.vs.get()) {
             record.value.vs = s.vs;
             c.vs = int32_t(cur_->vs.size());
@@ -1309,7 +1535,7 @@ private:
             c.ps = int32_t(cur_->ps.size());
             cur_->ps.push_back(s.ps);
         }
-        if (cur_->bytes.size() == first && c.vs < 0 && c.ps < 0) return;
+        if (cur_->bytes.size() == first && !c.bindings && c.vs < 0 && c.ps < 0) return;
         c.data = uint32_t(first);
         c.size = uint32_t(cur_->bytes.size() - first);
         cur_->cmds.push_back(c);
@@ -1533,6 +1759,9 @@ private:
         State& state = replay_[size_t(c.state)];
         switch (c.op) {
             case Op::State: {
+#ifdef NGB_DIRECT3D
+                c.ApplyBindings(state);
+#endif
                 uint8_t* s = reinterpret_cast<uint8_t*>(&state);
                 for (const uint8_t* p = data; p < data + c.size;) {
                     uint32_t head[2];
@@ -1552,32 +1781,80 @@ private:
             }
             case Op::Billboards:
 #ifdef NGB_DIRECT3D
-                for (const auto& strip : std::span(b.strips).subspan(c.a, c.c)) {
-                    state.streams[0] = strip.stream;
-                    state.textures[0] = strip.texture;
-                    const uint8_t* index_data;
-                    if (strip.indices.retained) {
-                        index_data = b.index_snapshots[strip.indices.retained - 1]->data();
-                    } else if (strip.indices.quad) {
-                        index_data = reinterpret_cast<const uint8_t*>(quad_topologies[strip.indices.quad - 1].indices.data());
-                    } else {
-                        index_data = b.bytes.data() + strip.indices.offset;
+            {
+                size_t single_texture_left = 0;
+                for (auto runs = std::span(b.strips).subspan(c.a, c.c); !runs.empty();) {
+                    // Packing a pair saves only one draw and copies both vertex streams.
+                    constexpr unsigned min_runs = 3;
+                    size_t individual = 1;
+                    if (runs.size() >= min_runs && state.vs_handle == 0x142 && runs.front().indices.quad) {
+                        const auto& strip = runs.front();
+                        std::array<ParticleQuadRun, kBillboardsPerDraw> group;
+                        std::array<uint32_t, 4> textures{};
+                        unsigned n = 0, count = 0, used = 0;
+                        for (const auto& r : runs.first(single_texture_left ? single_texture_left : runs.size())) {
+                            if (!r.indices.quad || r.stream.stride != 24 || !r.texture ||
+                                count + r.count > kBillboardsPerDraw || (single_texture_left && r.texture != strip.texture)) break;
+                            unsigned slot = 0;
+                            while (slot < used && textures[slot] != r.texture) ++slot;
+                            if (slot == used) {
+                                if (used == textures.size()) break;
+                                textures[used++] = r.texture;
+                            }
+                            group[n++] = {r.stream, r.texture, r.count, slot, quad_topologies[r.indices.quad-1].indices};
+                            count += r.count;
+                        }
+                        // A texture switch in the fragment shader has a cost on every covered sample.
+                        // Short runs keep stage zero's ordinary shader, including across different meshes.
+                        if (n >= min_runs && (used == 1 || n >= 4 * used) && inner_->DrawParticleQuads(state, std::span(group).first(n),
+                                std::span(b.billboards).subspan(strip.first, count))) {
+                            if (single_texture_left) single_texture_left -= n;
+                            runs = runs.subspan(n);
+                            continue;
+                        }
+                        if (used > 1) {
+                            // Process this rejected range once in contiguous, single-image groups.
+                            single_texture_left = n;
+                            continue;
+                        }
+                        // A homogeneous range shares the texture and all required state.
+                        // If rejected, use its original draws without rescanning its suffixes.
+                        if (n) individual = n;
                     }
-                    std::span<const uint8_t> indices(index_data, strip.indices.count * sizeof(uint16_t));
-                    auto particles = std::span(b.billboards).subspan(strip.first, strip.count);
-                    if (strip.count == 1) {
-                        particles.front().Apply(state);
-                        inner_->Draw(state, 6, 0, strip.indices.count, indices.data(), &strip.indices.bounds);
-                    } else {
-                        inner_->DrawBillboards(state, indices, strip.indices.bounds, particles);
+                    if (single_texture_left) single_texture_left -= individual;
+                    for (const auto& strip : runs.first(individual)) {
+                        state.streams[0] = strip.stream;
+                        state.textures[0] = strip.texture;
+                        const uint8_t* index_data;
+                        if (strip.indices.retained) {
+                            index_data = b.index_snapshots[strip.indices.retained - 1]->data();
+                        } else if (strip.indices.quad) {
+                            index_data = reinterpret_cast<const uint8_t*>(quad_topologies[strip.indices.quad - 1].indices.data());
+                        } else {
+                            index_data = b.bytes.data() + strip.indices.offset;
+                        }
+                        std::span<const uint8_t> indices(index_data, strip.indices.count * sizeof(uint16_t));
+                        auto particles = std::span(b.billboards).subspan(strip.first, strip.count);
+                        if (strip.count == 1) {
+                            particles.front().Apply(state);
+                            inner_->Draw(state, 6, 0, strip.indices.count, indices.data(), &strip.indices.bounds);
+                        } else {
+                            inner_->DrawBillboards(state, indices, strip.indices.bounds, particles);
+                        }
                     }
+                    runs = runs.subspan(individual);
                 }
+            }
 #endif
                 break;
             case Op::Draw:
 #ifdef NGB_DIRECT3D
                 if (c.d == 2) {
                     inner_->DrawSnapshot(state, c.a, c.b, b.index_snapshots[c.size], {}, c.effect);
+                    break;
+                }
+                if (c.d == 3) {
+                    inner_->DrawSnapshot(state, c.a, c.b, PlaybackIndices(c.size, data, c.c), {}, c.effect);
                     break;
                 }
 #endif
@@ -1634,7 +1911,7 @@ private:
     // the title's side (cap_: a call being recorded; the render thread takes the batch under it too)
     std::recursive_mutex cap_;
     Batch* cur_ = nullptr;
-    std::thread::id title_, render_;
+    std::thread::id render_;
 #ifdef NGB_DIRECT3D
     const State* fixed_source_ = nullptr;
     uint64_t fixed_revision_ = 0;
@@ -1645,6 +1922,7 @@ private:
     struct IndexPosition { uint64_t snapshot, batch; uint32_t position; };
     IndexPosition index_positions_[kIndexSets]{};
     IndexSlot index_slots_[kIndexSets][2]{};
+    alignas(64) std::shared_ptr<const IndexSnapshot> worker_indices_[2048]{};
     uint8_t index_victim_[kIndexSets]{};
     unsigned index_hits_ = 0;
     bool recording_visibility_ = false;
@@ -1666,7 +1944,6 @@ private:
     uint32_t header_mask_ = 0;
     bool header_has_up_ = false, header_inline_lines_ = false;
 #endif
-    std::unordered_map<uint32_t, uint64_t> resource_batches_;
     std::unordered_map<uint32_t, uint64_t> data_batches_;
     Peek sent_peek_;
     bool peek_sent_ = false;

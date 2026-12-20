@@ -46,6 +46,23 @@ template<bool Prepared = false> struct Tables {
     }
 };
 
+static void SetTextureFactor(uint32_t color) {
+    if (R32(0x977920) == color) return;
+    NativeFlush();
+    Tables<true> tables;
+    tables.Complex(0x977920, gpu::kRsTextureFactor, color);
+}
+
+static void BindStream(uint32_t buffer, uint32_t stride) {
+    uint32_t previous = R32(0x3d93b0);
+    if (previous != buffer) {
+        NativeBind(previous, buffer);
+        W32(0x3d93b0, buffer);
+    }
+    W32(0x3d93a8, stride);
+    SetDrawStream(0, buffer, stride);
+}
+
 static void BindVertex(uint32_t address) {
     // Binding can release the previous resource and enter the guest allocator.
     // Acquire ordinary-RAM views only after that boundary, never across it.
@@ -61,13 +78,7 @@ static void BindVertex(uint32_t address) {
             if (it != g_vs.end()) g_state.vs = it->second;
         }
     }
-    uint32_t previous_buffer = R32(0x3d93b0);
-    if (previous_buffer != buffer) {
-        NativeBind(previous_buffer, buffer);
-        W32(0x3d93b0, buffer);
-    }
-    W32(0x3d93a8, stride);
-    SetDrawStream(0, buffer, stride);
+    BindStream(buffer, stride);
 }
 
 template<bool Prepared> void WriteFixed(Tables<Prepared>& t, const uint32_t* settings, uint32_t fog) {
@@ -111,20 +122,12 @@ static bool LightingBound(const float* current, const float* wanted) {
 #endif
 }
 
-template<bool Prepared> void FixedParameters(uint32_t address, const uint32_t* m, const uint32_t* cache,
-                                            mesh_assets::Mesh* mesh = nullptr) {
+template<bool Prepared> void FixedParameters(uint32_t address, const uint32_t* m, const uint32_t* cache) {
+    __builtin_prefetch(&mesh_assets::BucketFor(address), 0, 3);
     const uint32_t* settings = m + 8;
     const uint32_t fog = settings[1] && R32(0x44b3c0);
-    bool fixed_bound;
-    if (mesh) {
-        auto& fixed = mesh->fixed;
-        if (std::memcmp(fixed.source, settings, sizeof fixed.source)) fixed.Decode(settings);
-        settings = fixed.source;
-        fixed_bound = FixedBound(settings, cache, fog, fixed.blend, fixed.stencil);
-    } else {
-        const uint32_t blend[] = {0, settings[6], settings[7], settings[3]}, stencil[] = {1, settings[8]};
-        fixed_bound = FixedBound(settings, cache, fog, blend, stencil);
-    }
+    const uint32_t blend[] = {0, settings[6], settings[7], settings[3]}, stencil[] = {1, settings[8]};
+    const bool fixed_bound = FixedBound(settings, cache, fog, blend, stencil);
     if (!fixed_bound) {
         Tables<Prepared> t;
         WriteFixed(t, settings, fog);
@@ -192,7 +195,7 @@ static void ApplyCombiner(Tables<Prepared>& t, unsigned stage, const uint32_t* w
         t.Texture(stage, 0x9779a8 + i * 4, 12 + i, wanted[i], 0x800);
 }
 
-template<bool Prepared = false> void Texture(unsigned stage, uint32_t address, const uint32_t* source = nullptr) {
+static const uint32_t* BindTexture(unsigned stage, uint32_t address, const uint32_t* source) {
     uint32_t handle = source ? source[1] : R32(address + 4);
     uint32_t cache = 0x977968 + stage * 4;
     if (R32(cache) != handle) {
@@ -200,17 +203,20 @@ template<bool Prepared = false> void Texture(unsigned stage, uint32_t address, c
         NativeBind(R32(kNativeDevice + 0xf88 + stage * 4), handle);
         W32(kNativeDevice + 0xf88 + stage * 4, handle);
         g_state.textures[stage] = handle;
-        native_mesh_changed |= gpu::PreparedState::TexturesAndPalettes | gpu::PreparedState::HeaderBindings | gpu::PreparedState::HeaderWrite(handle);
+        native_mesh_changed |= gpu::PreparedState::TextureBinding(stage) | gpu::PreparedState::BoundHeader(stage) | gpu::PreparedState::HeaderWrite(handle);
         source = nullptr; // A release can re-enter the title and replace or edit this page.
     }
-    const auto* m = source ? source : static_cast<const uint32_t*>(ReadPtr(address, 0x40));
+    return source ? source : static_cast<const uint32_t*>(ReadPtr(address, 0x40));
+}
+
+template<bool Prepared> void TextureParameters(unsigned stage, uint32_t address, const uint32_t* m) {
     // Animated frames often change only the binding above. Compare the live
     // title registers before mapping the tables containing the write targets.
     constexpr uint32_t filter_base = 0x977984;
     const auto* cached = static_cast<const uint32_t*>(HostPtr(filter_base + stage * 128, 0x68));
     const uint32_t filters[] = {2, 2, 1, m[12]};
-    const bool combiner_changed = std::memcmp(cached + (0x9779a8 - filter_base) / 4, m + 4, 8 * sizeof(uint32_t)) != 0;
-    const bool filters_changed = std::memcmp(cached, filters, sizeof filters) != 0;
+    const bool combiner_changed = !gpu::SameRecord<8 * sizeof(uint32_t)>(cached + (0x9779a8 - filter_base) / 4, m + 4);
+    const bool filters_changed = !gpu::SameRecord<sizeof filters>(cached, filters);
     const bool load_matrix = m[15] && R32(0x977bc4 + stage * 4) != 0x44b3d0;
     if (!combiner_changed && !filters_changed && cached[(0x9779cc - filter_base) / 4] == m[14] &&
         cached[(0x9779e8 - filter_base) / 4] == m[15] && !load_matrix) return;
@@ -240,6 +246,10 @@ template<bool Prepared = false> void Texture(unsigned stage, uint32_t address, c
     }
 }
 
+template<bool Prepared = false> void Texture(unsigned stage, uint32_t address, const uint32_t* source = nullptr) {
+    TextureParameters<Prepared>(stage, address, BindTexture(stage, address, source));
+}
+
 // Apply an ordinary one-stage surface in one renderer visit. The caller
 // establishes the texture call's real guest frame before a bind can release
 // its previous resource. Texture reads the live sampler after that release.
@@ -248,7 +258,7 @@ bool PrepareMesh(uint32_t address, uint32_t return_slot, BeginStage begin_stage)
     BindVertex(address);
     const auto* m = static_cast<const uint32_t*>(ReadPtr(address, 0x60));
     const auto* cache = static_cast<const uint32_t*>(ReadPtr(cache_base, 0x520));
-    FixedParameters<true>(address, m, cache, mesh_assets::Find(address));
+    FixedParameters<true>(address, m, cache);
 
     // Fixed and lighting writes are complete. Use the live layout, including
     // the extra lighting block on lit meshes, before entering the first stage.

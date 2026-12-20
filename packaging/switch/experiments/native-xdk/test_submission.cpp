@@ -9,6 +9,7 @@ namespace {
 std::atomic<uint64_t> calls[4]{};
 std::atomic<uint64_t> instanced[2]{};
 std::atomic<uint64_t> unindexed_draws{};
+std::atomic<uint64_t> indexed_draws{};
 PFN_vkCmdDraw cmd_draw;
 PFN_vkCmdDrawIndexed cmd_draw_indexed;
 PFN_vkQueueSubmit queue_submit;
@@ -39,6 +40,7 @@ void VKAPI_PTR Draw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, 
 }
 void VKAPI_PTR DrawIndexed(VkCommandBuffer cmd, uint32_t indices, uint32_t instances, uint32_t first,
                            int32_t vertex, uint32_t base) {
+    ++indexed_draws;
     if (instances > 1) ++instanced[1];
     cmd_draw_indexed(cmd, indices, instances, first, vertex, base);
 }
@@ -58,3 +60,4 @@ extern "C" void ngb_test_submission_counts(uint64_t* output) {
 }
 extern "C" uint64_t ngb_test_instanced_draws(bool indexed) { return instanced[indexed].load(); }
 extern "C" uint64_t ngb_test_unindexed_draws() { return unindexed_draws.load(); }
+extern "C" uint64_t ngb_test_indexed_draws() { return indexed_draws.load(); }

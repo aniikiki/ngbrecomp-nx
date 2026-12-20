@@ -6,10 +6,44 @@
 #include "d3d_funcs.h"
 #include "material.h"
 #include "output.h"
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef NGB_NATIVE_XDK
+#include "model_angle.h"
+double ngb_light_sin(double angle) { return model_angle(angle, 0); }
+double ngb_light_cos(double angle) { return model_angle(angle, 1); }
+
+/* All bounds in a camera view use its rounded half angle. Retain each libm
+ * result on the guest worker, including the sign of zero in its input. */
+struct ViewAngle { uint64_t input; double value; };
+static double view_angle(struct ViewAngle *last, double angle, double (*calculate)(double))
+{
+    uint64_t input;
+    memcpy(&input, &angle, sizeof input);
+    if (!isfinite(angle)) return calculate(angle);
+    if (input != last->input) {
+        last->value = calculate(angle);
+        last->input = input;
+    }
+    return last->value;
+}
+
+double ngb_scene_view_sin(double angle)
+{
+    static struct ViewAngle last;
+    return view_angle(&last, angle, sin);
+}
+
+double ngb_scene_view_cos(double angle)
+{
+    static struct ViewAngle last = {0, 1};
+    return view_angle(&last, angle, cos);
+}
+#endif
 
 void d3d_hle_frame_wait(void);
 

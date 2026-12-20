@@ -53,7 +53,30 @@ static int ngb_d3d_native_enabled() { return 1; }
 #undef ngb_guest_block_poll
 #define ngb_ram_span light_span
 #define mesh_poll light_poll
+#define NGB_NATIVE_XDK
+static int ngb_direct_detail_frame;
+static uint32_t test_words[8 * 36];
+static unsigned active_calls, active_cases;
+static uint32_t *ngb_d3d_active_lights(unsigned n, const uint8_t *frame) {
+    if (n < 2 || n > 8 || frame != reinterpret_cast<uint8_t*>(&MEM32(esp - 12))) std::abort();
+    if (light_case & 512) return nullptr;
+    ++active_cases;
+    return test_words;
+}
+static void track_draw_call(int, int) {}
+static void ngb_d3d_update_active_light(uint32_t *table, uint8_t *frame) {
+    if (table != test_words + esi * 36 || frame != reinterpret_cast<uint8_t*>(&MEM32(esp))) std::abort();
+    ++active_calls;
+    trace_light_step(D3DF_D3DDevice_SetLight);
+    esp += 12;
+    PUSH32(esp, 1);
+    eax = esi;
+    PUSH32(esp, 0x00317D81u);
+    trace_light_step(D3DF_D3DDevice_LightEnable);
+    esp -= 4;
+}
 #include "../../runtime/direct/native_model_lights.inc"
+#undef NGB_NATIVE_XDK
 #undef mesh_poll
 #undef ngb_ram_span
 #undef RECOMP_ENTRY
@@ -62,7 +85,7 @@ static int ngb_d3d_native_enabled() { return 1; }
 static void test_model_lights()
 {
     std::vector<uint32_t> expected;
-    for (light_case = 0; light_case < 2048; ++light_case) {
+    for (light_case = 0; light_case < 8192; ++light_case) {
         for (bool native : {false, true}) {
             std::mt19937 gen(light_case);
             for (auto range : {Range{0x9ac0a0, 8 * 124}, Range{light_stack - 136, 144},
@@ -80,6 +103,16 @@ static void test_model_lights()
             esp = light_stack; eax = gen(); ecx = gen(); edx = gen();
             ebx = gen(); esi = gen(); edi = gen(); xmm0 = {{1,2,3,4}};
             light_disable_span = light_case % 7 == 0;
+            ngb_direct_detail_frame = !(light_case % 13);
+            ngb_pending_dpcs = !!(light_case & 4);
+            ngb_poll_mask = (light_case % 11) ? 63 : 5;
+            ngb_guest_polls = light_case / 64;
+            if (light_case >= 2048 && !(light_case & 4)) {
+                for (unsigned i = 0; i < 2 + light_case % 7; ++i) {
+                    MEM32(0x9ac118 + i * 124) = 1;
+                    MEM32(0x9ac0a0 + i * 124) = i % 3 + 1;
+                }
+            }
             light_poll_number = 0; light_trace.clear();
             if (native) { if (!ngb_direct_model_lights()) std::abort(); }
             else sub_00317D10();
@@ -93,6 +126,11 @@ static void test_model_lights()
             }
         }
     }
+    if (active_cases < 64 || active_calls < 256) std::abort();
+    std::printf("PASS: %u active light groups, %u slots\n", active_cases, active_calls);
+    ngb_direct_detail_frame = ngb_pending_dpcs = 0;
+    ngb_guest_polls = 0;
+    ngb_poll_mask = 63;
     for (int offset = -24; offset <= 24; offset += 4) {
         for (bool native : {false, true}) {
             constexpr uint32_t record = 0x9ac0a0;
@@ -147,5 +185,5 @@ static void test_model_lights()
     MEM32(esp - 4) = 0;
     if (!finish_disabled_lights() || esi != 8 || edi != 0x9ac4f8 || eax || ngb_guest_polls != 7) std::abort();
     device_lights_disabled = false; ngb_guest_polls = 0; ngb_poll_mask = ~0u;
-    std::puts("PASS: 2048 model light submissions, eight slot calls, polls, mutable data, guest stack and registers");
+    std::puts("PASS: 8192 model light submissions, eight slot calls, polls, mutable data, guest stack and registers");
 }

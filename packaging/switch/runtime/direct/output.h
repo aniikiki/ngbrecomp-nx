@@ -10,6 +10,8 @@ int ngb_d3d_native_enabled(void);
 int ngb_d3d_native_entry(uint32_t address);
 int ngb_d3d_light_enable_ready(uint32_t index, uint32_t stack);
 int ngb_d3d_set_light_ready(uint32_t stack);
+uint32_t* ngb_d3d_active_lights(unsigned count, const uint8_t* frame);
+void ngb_d3d_update_active_light(uint32_t* words, uint8_t* frame);
 int ngb_d3d_lights_already_disabled(unsigned first);
 int ngb_d3d_material_fixed(uint32_t address);
 int ngb_d3d_material_texture(unsigned stage, uint32_t address);
@@ -19,6 +21,12 @@ unsigned ngb_d3d_model_suspend(void);
 void ngb_d3d_model_resume(unsigned depth);
 extern uint64_t ngb_native_material_meshes;
 void ngb_d3d_native_poll(void);
+#ifdef NGB_NATIVE_XDK
+int ngb_d3d_poll_quiet(uint64_t until);
+#ifdef NGB_NATIVE_DIAG
+void ngb_d3d_record_quiet_poll(void);
+#endif
+#endif
 void ngb_d3d_native_report(void);
 void ngb_scene_native_start(void);
 void ngb_scene_native_present(unsigned draws);

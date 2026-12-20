@@ -77,6 +77,10 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t reg
 // fixed function vertex state a shader is built for
 constexpr uint32_t kCombatClipPlanes = 1u << 31;  // FixedKey::light, native UT geometry
 constexpr uint32_t kBillboardInstances = 1u << 30; // FixedKey::light, clip matrix and colour per instance
+constexpr uint32_t kPackedParticleQuads = 1u << 28; // matrix index and texture slot in vertex register 15
+constexpr uint8_t kParticleTextureSlots = 2; // PixelKey::instance_factor, flat slot plus fade alpha
+constexpr uint8_t kParticleTwoTextureSlots = 3;
+constexpr uint8_t kParticleBaseLevel = 4;    // every sampled image has one mip and the same min/mag filter
 constexpr uint32_t kCullZeroAlpha = 1u << 29; // fixed-function triangles whose source alpha contains vertex alpha
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:

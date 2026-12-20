@@ -11,15 +11,15 @@ static inline bool ngb_arm_finite(float32x4_t v)
     return vmaxvq_u32(magnitude) < 0x7f800000;
 }
 
-/* In this range, products have exponents within [-60, 61]. Cancellation
- * between two rounded products still fits in the binary32 normal range.
- * Outside it, the generated x87 path also models extended-exponent results. */
+/* For nonzero magnitudes in [2^-30, 2^60], four products sum to at most
+ * 2^122. Rounded products are multiples of 2^-83 so cancellation cannot
+ * produce a subnormal. Outside this range use the generated x87 path. */
 static inline uint32x4_t ngb_arm_dot_range(float32x4_t value)
 {
     uint32x4_t mag = vandq_u32(vreinterpretq_u32_f32(value), vdupq_n_u32(0x7fffffff));
     return vorrq_u32(vceqq_u32(mag, vdupq_n_u32(0)),
                      vandq_u32(vcgeq_u32(mag, vdupq_n_u32(97u << 23)),
-                               vcleq_u32(mag, vdupq_n_u32(157u << 23))));
+                               vcleq_u32(mag, vdupq_n_u32(187u << 23))));
 }
 
 static inline bool ngb_arm_x87_row(uint32_t matrix, uint32_t dest, bool column)

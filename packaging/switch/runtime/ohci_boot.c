@@ -739,3 +739,17 @@ void ngb_bus_write32(uint32_t va, uint32_t value)
     }
     regs[offset / 4] = value;
 }
+
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+/* The controller checks port presence on every poll. A frame boundary or
+ * an asserted interrupt needs the ordinary path and its guest callbacks. */
+int ngb_ohci_quiet(uint64_t elapsed)
+{
+    if ((regs[CONTROL / 4] & 0xc0) != 0x80 || elapsed - frame_epoch >= 1000000)
+        return 0;
+    if (scanning_ports && atomic_load(&pad_present) != ((regs[PORT1 / 4] & 1) != 0))
+        return 0;
+    uint32_t enabled = regs[IRQ_ENABLE / 4];
+    return !(enabled & 0x80000000u) || !(regs[IRQ_STATUS / 4] & enabled);
+}
+#endif

@@ -42,7 +42,14 @@
 #define BOOT_STACK_TOP 0x03fff000u
 #define THUNK_BASE 0xfe000000u
 
-#ifdef __SWITCH__
+#ifdef NGB_COMPACT_CHECKPOINT
+/* game_checkpoint.S provides the private ABI storage. */
+_Static_assert(sizeof(RecompRegs) <= 512 && _Alignof(RecompRegs) <= 64, "register layout");
+_Static_assert(offsetof(RecompRegs, r_ebp) == 28 && offsetof(RecompRegs, r_seh_ebp) == 36 &&
+               offsetof(RecompRegs, r_fp_top) == 44 && offsetof(RecompRegs, r_fp_control_word) == 52 &&
+               offsetof(RecompRegs, r_fp_stack) == 56 && offsetof(RecompRegs, r_xmm0) == 120 &&
+               offsetof(RecompRegs, r_xmm5) == 200, "private guest math layout");
+#elif defined(__SWITCH__)
 RecompRegs g_regs;
 #else
 RECOMP_TLS RecompRegs g_regs;
@@ -82,8 +89,13 @@ static char stopped_reason[256];
 #define current_va ngb_reg_current_va
 #define recent ngb_reg_recent
 #define entries ngb_reg_entries
+#ifdef NGB_COMPACT_CHECKPOINT
+extern uint32_t current_va, recent[32];
+extern uint64_t entries;
+#else
 __attribute__((visibility("hidden"))) uint32_t current_va, recent[32];
 __attribute__((visibility("hidden"))) uint64_t entries;
+#endif
 #else
 static uint32_t current_va, recent[32];
 static uint64_t entries;
@@ -108,8 +120,11 @@ int ngb_title_display_enabled(void) { return atomic_load(&title_display_enabled)
 #endif
 /* Zero once the game reaches its interactive title, where the player may wait indefinitely. */
 static uint64_t startup_deadline;
+#ifndef NGB_COMPACT_CHECKPOINT
 uint64_t ngb_guest_polls;
 unsigned ngb_poll_mask = 3;
+unsigned ngb_pending_dpcs;
+#endif
 static int reported_contiguous_access;
 static uint32_t menu_cursor;
 static uint32_t flicker_filter, luma_filter, saved_av_data;
@@ -124,14 +139,24 @@ static uint32_t shutdown_registrations[32];
 static int delivering_callback;
 static bool interrupt_enabled = true;
 static uint32_t usb_interrupt, gpu_interrupt, apu_interrupt, ac97_interrupt, dpc_queue[32];
-unsigned ngb_pending_dpcs;
 static void poll_callbacks(void);
+
+/* Keep the general boot adapter at its default level. Optimize only
+ * the integer scheduler and its memory checks at the higher level. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+#define NGB_POLL_CODE __attribute__((optimize("O3")))
+#else
+#define NGB_POLL_CODE
+#endif
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+static int quiet_poll(uint64_t ticket);
+#endif
 static void yield_worker(void);
 static void report_workers(void);
 static void fire_timer(uint32_t address, uint32_t dpc, int periodic);
 extern size_t recomp_get_count(void);
 
-static uint64_t now_ns(void)
+static inline uint64_t now_ns(void)
 {
 #ifdef __SWITCH__
     return armTicksToNs(armGetSystemTick());
@@ -265,8 +290,12 @@ void ngb_checkpoint(uint32_t va)
     ngb_guest_block_poll();
 }
 
+NGB_POLL_CODE
 void ngb_poll_due(uint64_t ticket)
 {
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+    if (__builtin_expect(quiet_poll(ticket), 1)) return;
+#endif
     if (interrupt_enabled && !delivering_callback &&
         (usb_interrupt || gpu_interrupt || apu_interrupt || ac97_interrupt || ngb_pending_dpcs))
         poll_callbacks();
@@ -316,6 +345,30 @@ static inline void *contiguous_page(uint32_t va, size_t span)
     }
     return NULL;
 }
+
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+/* A failed probe must not dirty a clean page before a guest callback.
+ * Only accept an ordinary low page or an already dirty physical page.
+ * Leave the tick counter and tracked render targets to the regular path. */
+NGB_POLL_CODE
+int ngb_dma_peek_word(uint32_t address, uint32_t *value)
+{
+    const void *p;
+    if (address < 4096 || address >= 0x08000000u) return 0;
+    if (address < RAM_BYTES) {
+        if ((address & 4095) + 4 > ngb_fast_page_bytes[address >> 12]) return 0;
+        p = ngb_fast_ram + address;
+    } else {
+        const unsigned page = address >> 12;
+        const uint8_t *base = ngb_contiguous_pages[page];
+        if (!ngb_scene_active || !base || (address & 4095) > 4092 || ngb_target_pages[page] ||
+            ngb_vertex_dirty[page] != 1 || ngb_texture_dirty[page] != 1) return 0;
+        p = base + (address & 4095);
+    }
+    memcpy(value, p, 4);
+    return 1;
+}
+#endif
 
 void *ngb_guest_high_vector(uint32_t address)
 {
@@ -522,15 +575,21 @@ static void fire_timer(uint32_t address, uint32_t dpc, int periodic)
     if (dpc) call_dpc(dpc, 0, 0);
 }
 
-static void deliver_irq(uint32_t object, uint32_t pending, uint8_t level)
+static void deliver_pending_irq(uint32_t object, uint32_t pending, uint8_t level)
 {
-    if (!pending) return;
     uint8_t irql = (uint8_t)read32(object + 12);
     if (level >= irql) return;
     uint32_t args[] = {object, read32(object + 4)};
     uint32_t routine = read32(object);
     uint32_t handled = run_callback(routine, irql, args, 2);
     note("[IRQ] returned routine=%08x pending=%02x handled=%u", routine, pending, handled & 0xff);
+}
+
+static inline __attribute__((always_inline))
+void deliver_irq(uint32_t object, uint32_t pending, uint8_t level)
+{
+    if (__builtin_expect(pending != 0, 0))
+        deliver_pending_irq(object, pending, level);
 }
 
 static void poll_callbacks(void)
@@ -553,6 +612,44 @@ static void poll_callbacks(void)
 }
 
 #include "workers.inc"
+
+#if defined(NGB_NATIVE_XDK) && defined(NGB_DIRECT3D)
+/* Most polls cannot run guest code. Test all live inputs and deadlines
+ * without changing the poll frequency. Full polls use two clock reads to
+ * bracket the work. If preempted or near any deadline, dispatch normally.
+ * No observation survives the current guest poll. */
+NGB_POLL_CODE
+static int quiet_poll(uint64_t ticket)
+{
+    // An unregistered USB or audio line cannot require delivery. Checking
+    // all three lines here is also safe while registration is in progress.
+    if (!interrupt_enabled || delivering_callback || gpu_interrupt || ngb_pending_dpcs ||
+        g_fs_base >= RAM_BYTES - 36 || ngb_fast_page_bytes[(g_fs_base + 36) >> 12] != 4096)
+        return 0;
+    const uint64_t origin = atomic_load_explicit(&start_ns, memory_order_relaxed);
+    const uint64_t now = now_ns();
+    if (!origin || now < origin || !ngb_ohci_quiet(now - origin)) return 0;
+    if (ticket & 255u) return ngb_audio_irqs_quiet();
+
+    const uint64_t deadline = now + 10000;
+    if (deadline < now || startup_deadline || ngb_pending_disc_reads ||
+        !ngb_timers_quiet(deadline / 100) || !ngb_d3d_poll_quiet(deadline - origin) ||
+        !ngb_audio_quiet(now - origin, deadline - origin))
+        return 0;
+    unsigned skipped = 0;
+    if (thread_count > 1 && ngb_fast_ram[g_fs_base + 36] < 2 &&
+        choose_worker(now / 100, deadline / 100, &skipped) != running_worker)
+        return 0;
+    if (atomic_load(&cancel) || now_ns() > deadline) return 0;
+    skipped_event_waits += skipped;
+#ifdef NGB_NATIVE_DIAG
+    ngb_d3d_record_quiet_poll();
+#endif
+    return 1;
+}
+#endif
+
+#undef NGB_POLL_CODE
 
 void ngb_graphics_wait_until(uint64_t nanoseconds)
 {

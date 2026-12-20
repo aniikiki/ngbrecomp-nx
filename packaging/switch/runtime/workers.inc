@@ -51,6 +51,7 @@ static uint64_t fiber_switches, skipped_event_waits;
  * restoring an entire fiber just to discover that the event is still clear.
  * Dispatcher events live in guest RAM and can be signalled by guest stores;
  * inspect the current mapping, never retain a pointer across a context switch. */
+NGB_POLL_CODE
 static int event_wait_pending(const struct worker *w, uint64_t now)
 {
     if (!w->waiting || now >= w->wait_until) return 0;
@@ -69,22 +70,34 @@ static int event_wait_pending(const struct worker *w, uint64_t now)
     return !signal;
 }
 
-static unsigned next_worker(uint64_t now)
+// When probing an interval, any wakeup during that interval means we
+// must run the normal scheduler. Commit the skip count only once.
+NGB_POLL_CODE
+static unsigned choose_worker(uint64_t now, uint64_t until, unsigned *skipped)
 {
     unsigned parked = running_worker;
+    unsigned i = running_worker;
     for (unsigned n = 1; n < thread_count; ++n) {
-        unsigned i = (running_worker + n) % thread_count;
+        if (++i == thread_count) i = 0;
         const struct worker *w = &workers[i];
         if (w->suspended || w->exited) continue;
         /* If the current worker exits, even a delayed worker can pump
          * interrupts and sleeps until the first event or timeout. */
         if (parked == running_worker) parked = i;
-        if (w->wake_tick > now) continue;
-        if (!event_wait_pending(w, now)) return i;
-        ++skipped_event_waits;
+        if (w->wake_tick > until) continue;
+        if (w->wake_tick > now || !event_wait_pending(w, until)) return i;
+        ++*skipped;
     }
     return workers[running_worker].exited || workers[running_worker].suspended
         ? parked : running_worker;
+}
+
+static unsigned next_worker(uint64_t now)
+{
+    unsigned skipped = 0;
+    unsigned next = choose_worker(now, now, &skipped);
+    skipped_event_waits += skipped;
+    return next;
 }
 
 static void yield_worker(void)

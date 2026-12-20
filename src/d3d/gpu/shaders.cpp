@@ -783,9 +783,11 @@ FixedKey MakeFixedKey(const State& s) {
 // D3D's fixed function vertex pipeline: transform, lighting in view space, texture coordinate generation and transforms
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f) {
     bool billboards = (f.light & kBillboardInstances) != 0;
+    bool packed_particles = (f.light & kPackedParticleQuads) != 0;
     std::string s = Common(billboards);
     s += kVsHelpers;
-    s += VsInputs(regs, decode, billboards);
+    s += VsInputs(regs, decode, billboards && !packed_particles);
+    if (packed_particles) s += "    uint instance = (uint)i.v15.x >> 2;\n";
     s += kVsPrologue;
     auto v = [&](int r, const char* def) { return (regs >> r) & 1 ? F("i.v%d", r) : std::string(def); };
     bool clip_effect = !pretransformed && (f.light & kCombatClipPlanes);
@@ -910,6 +912,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    float4 axes = float4(oT0.xy, oT0.x + oT0.y, oT0.x - oT0.y);\n"
              "    o.clipLo = axes - uvc[0];\n    o.clipHi = uvc[1] - axes;\n";
     if (billboards) s += "    o.billboardFactor = c[base+4];\n";
+    if (packed_particles) s += "    o.billboardFactor.r = (uint)i.v15.x & 3u;\n";
     if (f.light & kCullZeroAlpha)
         s += "    o.alphaCull = o.d0.a == 0 ? -1.0 : 1.0;\n";
     return s + "    return o;\n}\n";
@@ -936,17 +939,43 @@ std::string PixelHlsl(const PixelKey& k) {
                             k.combat == CombatPixel::FadedGreater;
     if (sparse || greater || fade_alpha || k.combat == CombatPixel::UnlitAdditive) {
         s += "Texture2D tex0 : register(t0);\nSamplerState smp0 : register(s0);\n";
+        const unsigned layout = k.instance_factor & ~kParticleBaseLevel;
+        const unsigned slots = layout == kParticleTwoTextureSlots ? 2u : layout == kParticleTextureSlots ? 4u : 0u;
+        if (slots) {
+            for (unsigned stage = 1; stage < slots; ++stage)
+                s += F("Texture2D tex%d : register(t%d);\n", stage, stage);
+        }
         // Discard only controls blending. Read-only depth/stencil can reject occluded
         // fragments before the tile lookup; game visibility queries use the original shader.
         if (sparse || greater || k.shared_inputs) s += "[earlydepthstencil]\n";
         s += "float4 main(VOut i) : SV_Target {\n";
-        if (sparse) {
+        if (sparse && !slots) {
             // The mask includes the full bilinear footprint across both repeat seams.
             // This path has a single image level and identical min/mag filters.
             s += "    uint2 tile = min((uint2)(frac(i.tc0.xy) * 16), 15u);\n"
                  "    uint word = asuint(uvc[2 + (tile.y >> 3)])[((tile.y >> 1) & 3u)];\n"
                  "    if (i.d0.a == 0 || (word & (1u << (tile.x + 16u * (tile.y & 1u)))) == 0u) discard;\n"
                  "    float4 tap = tex0.SampleLevel(smp0, i.tc0.xy, 0);\n";
+        } else if (slots) {
+            // Evaluate the original UV gradients before choosing the image.
+            // All slots use stage zero's sampler, including its mip and AF settings.
+            const bool base_level = (k.instance_factor & kParticleBaseLevel) != 0;
+            s += base_level ? "    float2 uv = i.tc0.xy;\n" : "    float2 uv = i.tc0.xy, dx = ddx(uv), dy = ddy(uv);\n";
+            if (sparse) {
+                // Each image has its own footprint mask. A different slot may use mipmaps.
+                s += "    uint slot = (uint)i.billboardFactor.r;\n"
+                     "    if (asuint(pc[8].x) & (1u << slot)) {\n"
+                     "        uint2 tile = min((uint2)(frac(uv) * 16), 15u);\n"
+                     "        uint word = asuint(pc[2*slot + (tile.y >> 3)])[((tile.y >> 1) & 3u)];\n"
+                     "        if (i.d0.a == 0 || (word & (1u << (tile.x + 16u * (tile.y & 1u)))) == 0u) discard;\n"
+                     "    }\n";
+            }
+            s += "    float4 tap;\n"
+                 "    switch ((uint)i.billboardFactor.r) {\n";
+            const char* sample = base_level ? "SampleLevel(smp0, uv, 0)" : "SampleGrad(smp0, uv, dx, dy)";
+            for (unsigned stage = 1; stage < slots; ++stage)
+                s += F("    case %u: tap = tex%u.%s; break;\n", stage, stage, sample);
+            s += F("    default: tap = tex0.%s; break;\n    }\n", sample);
         } else s += "    float4 tap = tex0.Sample(smp0, i.tc0.xy);\n";
         const char* diffuse = (k.shared_inputs & kEqualVertexRGBA) ? "i.d0.aaaa" :
                               (k.shared_inputs & kEqualVertexRGB) ? "i.d0.rrra" : "i.d0";

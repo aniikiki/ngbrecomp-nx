@@ -85,6 +85,52 @@ static void update_gain(unsigned id,const uint32_t *v,unsigned fmt,unsigned chan
         else gain[bin==1 || bin==5 || bin==7 || bin==9][ch]+=level;
     }
 }
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+// Vector shift rounds towards minus infinity. Correct negative products
+// before shifting to reproduce the signed division for every sample.
+static inline int32x4_t mix_q15(int32x4_t x) {
+    uint32x4_t sign = vreinterpretq_u32_s32(vshrq_n_s32(x,31));
+    int32x4_t bias = vreinterpretq_s32_u32(vshrq_n_u32(sign,17));
+    return vshrq_n_s32(vaddq_s32(x,bias),15);
+}
+#endif
+static inline void mix_pcm16(unsigned start, unsigned count, const int16_t *input,
+                             unsigned channels, const int gain[2][2]) {
+    unsigned j=0;
+#if defined(__aarch64__)
+    // Each coefficient is nonnegative. A row sum up to 65536 keeps
+    // both products and the accumulation within a signed 32-bit lane.
+    if(gain[0][0]+gain[0][1]<=65536 && gain[1][0]+gain[1][1]<=65536) {
+        if(channels==1) {
+            for(;j+4<=count;j+=4) {
+                int32x4_t l=vmovl_s16(vld1_s16(input+j));
+                int32x4x2_t out=vld2q_s32(pcm_mix[start+j]);
+                out.val[0]=vaddq_s32(out.val[0],mix_q15(vmulq_n_s32(l,gain[0][0])));
+                out.val[1]=vaddq_s32(out.val[1],mix_q15(vmulq_n_s32(l,gain[1][0])));
+                vst2q_s32(pcm_mix[start+j],out);
+            }
+        } else {
+            for(;j+4<=count;j+=4) {
+                int16x4x2_t in=vld2_s16(input+2*j);
+                int32x4_t l=vmovl_s16(in.val[0]),r=vmovl_s16(in.val[1]);
+                int32x4x2_t out=vld2q_s32(pcm_mix[start+j]);
+                for(unsigned c=0;c<2;c++) {
+                    int32x4_t m=vmlaq_n_s32(vmulq_n_s32(l,gain[c][0]),r,gain[c][1]);
+                    out.val[c]=vaddq_s32(out.val[c],mix_q15(m));
+                }
+                vst2q_s32(pcm_mix[start+j],out);
+            }
+        }
+    }
+#endif
+    for(;j<count;j++) {
+        int l=input[j*channels],r=channels==2?input[2*j+1]:0;
+        for(unsigned ear=0;ear<2;ear++)
+            pcm_mix[start+j][ear]+=(int)(((int64_t)gain[ear][0]*l+(int64_t)gain[ear][1]*r)/32768);
+    }
+}
 static void mix_voice(unsigned id,const uint32_t *v,unsigned fmt,unsigned pos,unsigned end,unsigned loop,
                       double frac,double rate,unsigned n,uint64_t skipped){
     if(!n || !apu_config[NV_PAPU_VPSGEADDR/4] || (fmt&NV_PAVS_VOICE_CFG_FMT_MULTIPASS))return;
@@ -108,11 +154,36 @@ static void mix_voice(unsigned id,const uint32_t *v,unsigned fmt,unsigned pos,un
             if(count>end-p+1)count=end-p+1;
             int16_t buf[32*2];
             source_read(&cache,base+(uint32_t)p*2*channels,buf,count*2*channels);
-            for(unsigned j=0;j<count;j++){
-                int l=buf[j*channels],r=channels==2?buf[2*j+1]:0;
-                for(unsigned ear=0;ear<2;ear++)pcm_mix[i+j][ear]+=(int)(((int64_t)gain[ear][0]*l+(int64_t)gain[ear][1]*r)/32768);
-            }
+            mix_pcm16(i,count,buf,channels,gain);
             i+=count;p+=count;
+        }
+        return;
+    }
+    // The decoder yields 64 addressable frames per block. Reuse that
+    // span until the exact incremental position crosses a block or loop.
+    if(type==2 && channels==1) {
+        unsigned i=0;
+        while(i<n) {
+            uint64_t start=(uint64_t)cursor,p=start;
+            if(p>end){if(!(fmt&NV_PAVS_VOICE_CFG_FMT_LOOP))break;p=loop+(p-end-1)%(end-loop+1);}
+            unsigned block=p/64;
+            if(block!=last_block) {
+                decoded=decode_voice_block(id,&cache,base+block*36*stride,1);
+                last_block=block;
+            }
+            unsigned offset=p%64,span=63-offset;
+            if(span>end-p)span=end-p;
+            const int16_t *src=decoded+offset;
+            unsigned delta=0;
+            do {
+                int sample=src[delta];
+                pcm_mix[i][0]+=(int)((int64_t)gain[0][0]*sample/32768);
+                pcm_mix[i][1]+=(int)((int64_t)gain[1][0]*sample/32768);
+                i++;cursor+=rate;
+                uint64_t distance=(uint64_t)cursor-start;
+                if(distance>span)break;
+                delta=(unsigned)distance;
+            }while(i<n);
         }
         return;
     }
@@ -136,6 +207,32 @@ static void mix_voice(unsigned id,const uint32_t *v,unsigned fmt,unsigned pos,un
                 if(span>end-p)span=end-p;
             }
             unsigned delta=0;
+            if(src && bytes==2 && bits==1 && channels==1) {
+                do {
+                    int16_t sample;
+                    memcpy(&sample,src+delta*step,2);
+                    pcm_mix[i][0]+=(int)((int64_t)gain[0][0]*sample/32768);
+                    pcm_mix[i][1]+=(int)((int64_t)gain[1][0]*sample/32768);
+                    i++;cursor+=rate;
+                    uint64_t distance=(uint64_t)cursor-start;
+                    if(distance>span)break;
+                    delta=(unsigned)distance;
+                }while(i<n);
+                continue;
+            }
+            if(src && bytes==2 && bits==1 && channels==2) {
+                do {
+                    int16_t pair[2];
+                    memcpy(pair,src+delta*step,4);
+                    for(unsigned ear=0;ear<2;ear++)
+                        pcm_mix[i][ear]+=(int)(((int64_t)gain[ear][0]*pair[0]+(int64_t)gain[ear][1]*pair[1])/32768);
+                    i++;cursor+=rate;
+                    uint64_t distance=(uint64_t)cursor-start;
+                    if(distance>span)break;
+                    delta=(unsigned)distance;
+                }while(i<n);
+                continue;
+            }
             do {
                 int sample[2]={0};
                 for(unsigned c=0;c<channels;c++){

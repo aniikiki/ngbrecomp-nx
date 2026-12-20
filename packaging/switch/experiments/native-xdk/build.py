@@ -72,6 +72,8 @@ if sys.argv[1] == 'guest':
         sp.run([cc, '-c', out / (name + '.s'), '-o', out / (name + '.o')], check=True)
     from material_guest import build as build_material_guest
     build_material_guest(root, out)
+    from guarded_guest import compile_guest
+    compile_guest(root, out / 'guarded', runtime / 'direct', counts)
     print('Intercepted', len(counts), 'D3D library entries; material bridges retain the shipped PGO object.')
 elif sys.argv[1] == 'host':
     control = '--control' in sys.argv
@@ -101,7 +103,7 @@ elif sys.argv[1] == 'host':
     for i, value in enumerate(link):
         if 'ngb_boot_code.dir/' in value and re.search(r'recomp_\d{4}\.o$', value):
             name = Path(value).stem + '.c.o'
-            link[i] = str(out / name if not control and name in ('recomp_0009.c.o','recomp_0016.c.o','recomp_0028.c.o','recomp_0044.c.o','recomp_0045.c.o') else manifest[name])
+            link[i] = str(out / name if not control and name in ('recomp_0009.c.o','recomp_0010.c.o','recomp_0016.c.o','recomp_0028.c.o','recomp_0029.c.o','recomp_0044.c.o','recomp_0045.c.o') else manifest[name])
     link[1:1] = [str(full / 'entry.o'), str(full / 'gates.o'), str(base / 'native-regs/checkpoint.o')]
     prologue_flags = []
     if not control:
@@ -111,6 +113,8 @@ elif sys.argv[1] == 'host':
         prologue_flags = [f'-DNGB_PROLOGUE_START={start}', f'-DNGB_PROLOGUE_CAPTION={caption}',
                           '-DNGB_PROLOGUE_CLEAR=ngb_reg_sub_00231EB0']
         link_disc_archives(root, out, link)
+        from guest_cpu import link_cpu
+        link_cpu(root, out, link, "cc")
         from particle_guest import link_packets
         link_packets(root, out, link, "cc")
         from menu_profile import link_button_prompts, link_menu_profile
@@ -119,6 +123,12 @@ elif sys.argv[1] == 'host':
         if diagnostics:
             from particle_guest import link_profile
             link_profile(root, out, link, 'cc')
+        from guarded_guest import link_guest
+        link_guest(root, out / 'guarded', out, link, 'cc')
+        from guest_cpu import link_checked_blocks
+        link_checked_blocks(root, out / 'guarded', out, link, 'cc')
+
+    draw_options = ['-O3', '-mtune=cortex-a57', '-fno-semantic-interposition', '-fno-ipa-cp-clone', '-falign-functions=32:16', '-falign-loops=16:8', '-falign-jumps=4', '-falign-labels=4', '-fno-strict-aliasing']
     def compile_source(name, source=None, flags=()):
         if name == 'ohci_boot.c':
             # Some recorded scripts supply Xbox buttons directly.
@@ -156,6 +166,10 @@ elif sys.argv[1] == 'host':
         cmd[cmd.index('-o') + 1] = str(obj)
         cmd[cmd.index('-MF') + 1] = str(obj) + '.d'
         cmd[-1] = str(path)
+        # Append after the per-source optimization level. Use the same
+        # settings on the submission path in the replay and the player.
+        if not control and name in ('hle.cpp', 'threaded.cpp'):
+            cmd[-1:-1] = draw_options
         cmd[1:1] = ['-I' + str(original.parent), *flags]
         sp.run(cmd, cwd=host, check=True)
         return str(obj)
@@ -164,6 +178,7 @@ elif sys.argv[1] == 'host':
         (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,0.57.83,'))
     runtime_source = (runtime / 'runtime.c').read_text().replace('RECOMP_TLS RecompRegs g_regs;', 'RecompRegs g_regs;')
     runtime_source = runtime_source.replace('        ngb_menu_draw(cursor);', '        extern void replay_unlock(uint32_t); replay_unlock(g_ebx);\n        ngb_menu_draw(cursor);')
+    if not control: runtime_source = '#define NGB_COMPACT_CHECKPOINT 1\n' + runtime_source
     (sources / 'native-runtime.inc').write_text(runtime_source)
     test_flags = ['-DNGB_NATIVE_CONTRACT_TEST', '-I' + str(experiment)] if checks else []
     if push_diagnostics: test_flags += ['-DNGB_NATIVE_PUSH_DIAG']
@@ -173,7 +188,7 @@ elif sys.argv[1] == 'host':
     for name, source, flags in [
         ('files.c', None, ()), ('files_bridge.c', None, ()), ('identity.c', None, ()), ('opening_movie.c', None, prologue_flags),
         ('ohci_boot.c', None, ()), ('pgraph_boot.c', None, ('-Wno-unused-variable',)),
-        ('nv2a_boot.c', None, ()),
+        ('nv2a_boot.c', None, ()), ('timers.c', None, ()),
         ('scanout.c', None, ()),
         ('vm.c', (full / 'vm.c').read_text(), ()),
         ('contiguous.c', (full / 'contiguous.c').read_text(), ()),
@@ -183,6 +198,9 @@ elif sys.argv[1] == 'host':
         ('direct/platform.cpp', None, ()),
         ('scene/bridge.c', None, ()), ('vk/backend.cpp', None, ('-DNGB_RIGID_CLIP',)),
     ]:
+        if not control and name in ('vm.c', 'contiguous.c'):
+            from mark_pages import prepare_mapping
+            source = prepare_mapping(name, source)
         obj = compile_source(name, source, flags)
         old = [i for i,v in enumerate(link) if v.endswith('/' + Path(name).name + '.o') or
                (name == 'direct/hooks.c' and v.endswith('/exact-hooks.c.o'))]
@@ -214,19 +232,28 @@ elif sys.argv[1] == 'host':
               'packaging/switch/runtime/scene/bridge.c')]
     inputs += [root / 'src/d3d' / n for n in ('native_diag.h','native_diag.inc','native_pacing.h','native_cpu_phases.h')]
     inputs += [root / 'src/d3d/vk/cache_writer.h']
-    inputs += [root / 'src/d3d' / n for n in ('native_mesh.inc','native_simple.inc','compat/kernel/kernel.h','gpu/prepared.h','gpu/backend.h')]
+    inputs += [root / 'src/d3d' / n for n in ('native_mesh.inc','native_simple.inc','compat/kernel/kernel.h','gpu/prepared.h','gpu/equal_bytes.h','gpu/backend.h')]
     inputs += [root / 'src/d3d' / n for n in ('native_mesh_assets.inc','gpu/vertex.h','gpu/vertex.cpp')]
-    inputs += [runtime / 'direct' / n for n in ('native_mesh.inc','native_model.inc','native_render_list.inc','native_order_insert.inc','disc_archives.S','menu_profile.S','button_prompts.S')]
-    inputs += [runtime / 'button_prompts.c']
+    inputs += [runtime / 'direct' / n for n in ('native_mesh.inc','particle_defaults.inc','native_model.inc','native_render_list.inc','native_order_insert.inc','disc_archives.S','menu_profile.S','button_prompts.S')]
+    inputs += [runtime / 'button_prompts.c', experiment / 'guest_cpu.py', runtime / 'direct/game_checkpoint.S', runtime / 'direct/game_product.S', runtime / 'direct/game_convert.S',
+               runtime / 'direct/game_x87.c', runtime / 'direct/game_regs.h', runtime / 'direct/game_checks.c',
+               runtime / 'direct/game_vectors.c', runtime / 'direct/game_lights.c',
+               runtime / 'arm_math.h', runtime / 'switch_guest_regs.h',
+               runtime / 'direct/model_matrix.S', runtime / 'direct/model_pool.S', runtime / 'direct/model_lookup.S',
+               runtime / 'direct/model_angle.h', runtime / 'direct/contact_bounds.S',
+               runtime / 'direct/actor_scan.S', runtime / 'direct/game_triangle.c', runtime / 'direct/contact_pose.c']
+    inputs += [runtime / 'direct' / n for n in ('game_spans.h', 'game_preserve.S', 'game_exits.h')]
+    inputs += [runtime / 'direct/game_channel.c', runtime / 'direct/game_audio.h']
     inputs += [runtime / 'particle_prepare.h', runtime / 'matrix.h', runtime / 'direct/particle_profile.S', runtime / 'direct/particle_packets.S', experiment / 'particle_guest.py']
-    inputs += [runtime / n for n in ('workers.inc','diagnostics_flag.h','combat_perf.h','combat_perf.inc','files.c','files.h','files_bridge.c','files_bridge.h','disc_reads.inc','disc_names.inc','ohci_boot.c','ohci_boot.h','opening_movie.c','prologue_stream.inc','menu_profile.inc')]
+    inputs += [runtime / n for n in ('workers.inc','timers.c','timers.h','diagnostics_flag.h','combat_perf.h','combat_perf.inc','files.c','files.h','files_bridge.c','files_bridge.h','disc_reads.inc','disc_names.inc','ohci_boot.c','ohci_boot.h','opening_movie.c','prologue_stream.inc','menu_profile.inc')]
     inputs += [runtime / n for n in ('movie_audio.inc','audio_output.h','audio_output.inc')]
     if diagnostics:
         inputs += [experiment / 'story_gpu.inc']
     inputs += [root / 'src/d3d' / n for n in ('scene_recipe.h', 'native_scene_assets.inc', 'native_scene_draw.inc')]
-    inputs += [runtime / 'direct/native_scene.inc', runtime / 'direct/native_scene_lines.inc']
+    inputs += [runtime / 'direct' / n for n in ('native_scene.inc', 'native_scene_lines.inc', 'scene_bounds.S')]
     inputs += list(experiment.glob('*.py')) + [experiment / n for n in ('replay.c','native_contract.inc','native_lifetime_contract.inc','native_header_contract.inc','native_effect_contract.inc','test_pacing.cpp','test_combat_writer.c','test_material.cpp','test_mesh.cpp','test_simple.cpp')]
-    inputs += [experiment / n for n in ('test_scene.c','test_scene_assets.cpp','native_submission_contract.inc','native_shader_contract.inc','test_submission.cpp')]
+    inputs += [experiment / n for n in ('test_scene.c','test_scene_assets.cpp','test_bounds.c','test_bounds.S',
+                                        'native_submission_contract.inc','native_shader_contract.inc','test_submission.cpp')]
     metadata = {**compatibility(), 'record_prewarm': record_prewarm,
                 'binary_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
                 'sources': {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}}

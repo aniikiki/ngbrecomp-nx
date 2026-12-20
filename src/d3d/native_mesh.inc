@@ -26,6 +26,7 @@ static bool ResidentIndexCount(uint32_t count) { return count >= 64 && count <= 
 #include "native_scene_assets.inc"
 
 extern "C" void ngb_d3d_mesh_archive_released(uint32_t archive) {
+    ngb_scene_flush_quads();
     mesh_assets::ReleaseArchive(archive);
     ReleaseSceneArchive(archive);
 }
@@ -39,7 +40,7 @@ extern "C" void ngb_d3d_mesh_loaded(uint32_t address, uint32_t iterator) {
     uint32_t archive;
     std::memcpy(&archive, owner, 4);
     if (!archive) return;
-    auto& mesh = mesh_assets::Register(address, archive, m + 8);
+    auto& mesh = mesh_assets::Register(address, archive);
     const uint8_t* vertex = MeshLoadSpan(m[1], 28);
     if (!vertex) return;
     uint32_t shader;
@@ -72,17 +73,34 @@ static bool NativeMeshEnabled() {
     return mode == 2 ? phase == 1 || phase == 2 : mode;
 }
 
+// Owned by the current game thread until it reaches a callback, a scheduler
+// hand-off, or another material. Each item owns its live indices and pose.
+static std::array<gpu::OrderedParticleQuad, gpu::kBillboardsPerDraw> scene_quads;
+static unsigned scene_quad_count;
+
+extern "C" void ngb_scene_flush_quads(void) {
+    if (!scene_quad_count) return;
+    const auto quads = std::span(scene_quads).first(scene_quad_count);
+    scene_quad_count = 0;
+    if (quads.size() == 1) {
+        Draw(6, 0, 4, reinterpret_cast<const uint8_t*>(quads[0].indices.data()), true);
+    } else Draw(6, 0, 4, nullptr, true, gpu::CombatEffect::None, {}, quads);
+}
+
 // The token lives on the current host/fiber stack. A callback or another guest
 // worker must not inherit ownership of its caller's model traversal.
 extern "C" unsigned ngb_d3d_model_suspend(void) {
+    ngb_scene_flush_quads();
     unsigned depth = native_model_depth;
     native_model_depth = 0; native_mesh_coherent = false;
     return depth;
 }
 extern "C" void ngb_d3d_model_resume(unsigned depth) {
+    ngb_scene_flush_quads();
     native_model_depth = depth; native_mesh_coherent = false;
 }
 extern "C" void ngb_d3d_model_scope(int enter) {
+    ngb_scene_flush_quads();
     native_mesh_coherent = false;
     if (enter) ++native_model_depth;
     else --native_model_depth;
@@ -157,7 +175,7 @@ extern "C" void ngb_d3d_mesh_unbind(unsigned stage) {
     NativeBind(R32(kNativeDevice + 0xf88 + stage * 4), 0);
     W32(kNativeDevice + 0xf88 + stage * 4, 0);
     g_state.textures[stage] = 0;
-    native_mesh_changed |= Groups::TexturesAndPalettes | Groups::HeaderBindings;
+    native_mesh_changed |= Groups::TextureBinding(stage) | Groups::BoundHeader(stage);
 }
 // The first unused stage usually stays disabled from the previous mesh.
 // Its colour, alpha and resource registers share one guest page.
@@ -180,10 +198,7 @@ extern "C" void ngb_d3d_mesh_modulate(unsigned stage, uint32_t color) {
         t.Texture(stage, 0x9779c4, 19, 1, 0x800);
         t.Texture(stage, 0x9779b8, 16, 4, 0x800);
     }
-    if (R32(0x977920) == color) return;
-    NativeFlush();
-    material::Tables<true> t;
-    t.Complex(0x977920, gpu::kRsTextureFactor, color);
+    material::SetTextureFactor(color);
 }
 extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
     if (!R32(address + 0x1c)) return;
@@ -192,8 +207,11 @@ extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
     else ++native_mesh_syncs;
     SyncOwnedState(address);
     ++native_mesh_draws;
+    // Pin no pointer across the flush or draw. If one ordinary page holds
+    // both the vertex record and geometry, validate that page only once.
+    const auto* page = static_cast<const uint8_t*>(kernel::ReadPage(address + 4, 24));
     uint32_t geometry[3];
-    std::memcpy(geometry, ReadPtr(address + 0x10, sizeof geometry), sizeof geometry);
+    std::memcpy(geometry, page ? page + 12 : ReadPtr(address + 0x10, sizeof geometry), sizeof geometry);
     uint32_t kind = geometry[0], data = geometry[1];
     // The game's screen-history controller owns bit 2 while the trail is active.
     // Its additive mesh layers come through this material boundary before Vulkan.
@@ -204,13 +222,32 @@ extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
     if (!kind) RunPushBuffer(data, true, effect);
     else {
         uint32_t count = geometry[2] / 2;
-        uint32_t indices = kind == 1 ? R32(data + 4) + 12 :
-            R32(R32(R32(address + 4) + 0x18) + 4) + data;
+        uint32_t indices;
+        if (kind == 1) indices = R32(data + 4) + 12;
+        else {
+            uint32_t vertex;
+            if (page) std::memcpy(&vertex, page, sizeof vertex);
+            else vertex = R32(address + 4);
+            indices = R32(R32(vertex + 0x18) + 4) + data;
+        }
         if (!indices) return;
         const auto* live = static_cast<const uint8_t*>(ReadPtr(indices, size_t(count) * 2));
         if (ResidentIndexCount(count)) {
             if (auto* mesh = mesh_assets::Find(address)) {
-                auto snapshot = mesh->ResolveIndices(live, count);
+                // A billboard may need its topology and bounds on this thread.
+                // Only hand off strips that cannot satisfy CanInstanceBillboards.
+                if (g_state.ps || g_state.rs[gpu::kRsVertexBlend] || !g_state.rs[gpu::kRsZEnable] ||
+                    !g_state.simple[gpu::kMBlendEnable / 4] || g_state.simple[gpu::kMSrcBlend / 4] != 0x302 ||
+                    (g_state.simple[gpu::kMDestBlend / 4] != 1 && g_state.simple[gpu::kMDestBlend / 4] != 0x303) ||
+                    g_state.simple[gpu::kMBlendOp / 4] != 0x8006) {
+                    const auto& bucket = mesh_assets::BucketFor(address);
+                    const auto slot = 2 * (&bucket - mesh_assets::buckets) + (mesh - bucket.ways);
+                    Draw(6, 0, count, live, true, effect, {}, {}, uint16_t(slot + 1));
+                    return;
+                }
+                // Draw records the batch's owning copy synchronously. The
+                // mesh belongs to this thread until the next guest call.
+                const auto& snapshot = mesh->ResolveIndices(live, count);
                 Draw(6, 0, count, snapshot->data(), true, effect, snapshot);
                 return;
             }
@@ -228,3 +265,22 @@ extern "C" void ngb_d3d_mesh_stats(uint64_t out[8]) {
     native_mesh_attempts = native_mesh_batches = native_mesh_draws = native_mesh_syncs = native_mesh_reused = 0;
     ngb_native_mesh_enabled = NativeMeshEnabled();
 }
+
+#ifdef NGB_NATIVE_XDK
+// An idle poll still observes the render thread's completion fence. Leave
+// pending draws, visibility changes and callbacks to the usual service.
+extern "C" int ngb_d3d_poll_quiet(uint64_t until) {
+#ifdef NGB_NATIVE_DIAG
+    if (ngb_native_diag_sample) return 0;
+#endif
+    if (!native_push || native_polling || scene_quad_count || native_mesh_coherent ||
+        until >= native_vblank_due) return 0;
+    return native_callbacks.empty() || (g_backend && g_backend->FencePending(native_callbacks.front().fence));
+}
+
+#ifdef NGB_NATIVE_DIAG
+extern "C" void ngb_d3d_record_quiet_poll(void) {
+    NativeDiagScope diag(ND_POLL);
+}
+#endif
+#endif

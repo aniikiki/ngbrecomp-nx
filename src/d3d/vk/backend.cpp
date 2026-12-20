@@ -18,6 +18,9 @@
 #endif
 #include <volk.h>
 #include <vk_mem_alloc.h>
+#ifdef NGB_DIRECT3D
+#include <dxgiformat.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -471,6 +474,7 @@ public:
                uint32_t stencil) override;
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, const IndexBounds* bounds, CombatEffect effect) override;
 #ifdef NGB_DIRECT3D
+    bool DrawParticleQuads(State&, std::span<const ParticleQuadRun>, std::span<const BillboardInstance>) override;
     void DrawSnapshot(const State& s, uint32_t prim, uint32_t start, const std::shared_ptr<const IndexSnapshot>& indices,
                       PreparedState, CombatEffect effect) override {
         DrawGeometry(s, prim, start, indices->count(), indices->data(), &indices->bounds, effect, {}, indices->id);
@@ -494,9 +498,24 @@ public:
     void UseQuick(const QuickPeek& q) override { qk_ = q; }
 
 private:
+    struct BillboardConstants { float clip[16], factor[4]; };
+    struct ParticleGeometry {
+        struct Vertex { std::array<uint8_t, 24> xbox; float instance_slot; };
+        static_assert(sizeof(Vertex) == 28);
+        std::array<Vertex, 4 * kBillboardsPerDraw> vertices;
+        std::array<BillboardConstants, kBillboardsPerDraw> constants;
+        Assembled mesh;
+        std::array<VkImageView, 4> views{};
+        std::array<std::array<uint32_t, 8>, 4> tiles;
+        uint32_t tile_slots, texture_count;
+        bool transparent_regions, base_level;
+    };
+#ifdef NGB_DIRECT3D
+    ParticleGeometry particle_geometry_;
+#endif
     void DrawGeometry(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
                       const IndexBounds* bounds, CombatEffect effect, std::span<const BillboardInstance> instances,
-                      uint64_t index_version = 0);
+                      uint64_t index_version = 0, ParticleGeometry* particles = nullptr);
     VkDeviceSize UploadBillboards(const State& s, uint32_t width, uint32_t height,
                                  std::span<const BillboardInstance> instances);
     // the game's side of the call being drawn (gpu::Peek) and of the frame (QuickPeek): taken here at the call, or
@@ -851,7 +870,8 @@ private:
 
 #endif
     std::unordered_map<uint64_t, Tex> textures_;
-    VkImageView BindTexture(const State& s, int stage, TexInfo& info, bool& from_target, const Tex** bound_static);
+    VkImageView BindTexture(const State& s, int stage, TexInfo& info, bool& from_target, const Tex** bound_static,
+                            uint32_t header = 0);
     Image null2d_, nullcube_, null3d_;
     std::unordered_map<uint64_t, VkSampler> samplers_;
     VkSampler Sampler(const State& s, int stage, const TexInfo& info);
@@ -2904,10 +2924,11 @@ static uint64_t TextureSignature(const uint8_t* data, size_t bytes, uint64_t for
 #endif
 }
 
-VkImageView VulkanBackend::BindTexture(const State& s, int stage, TexInfo& info, bool& from_target, const Tex** bound_static) {
+VkImageView VulkanBackend::BindTexture(const State& s, int stage, TexInfo& info, bool& from_target, const Tex** bound_static,
+                                       uint32_t header) {
     info = TexInfo{};
     from_target = false;
-    uint32_t hdr = s.textures[size_t(stage)];
+    uint32_t hdr = header ? header : s.textures[size_t(stage)];
     TextureDesc d;
     if (!hdr || !Describe(hdr, d)) return VK_NULL_HANDLE;
     const FormatInfo& fi = Format(d.format);
@@ -3822,15 +3843,14 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
 VkDeviceSize VulkanBackend::UploadBillboards(const State& s, uint32_t width, uint32_t height,
                                             std::span<const BillboardInstance> instances) {
-    struct Constants { float clip[16], factor[4]; };
-    Constants constants[kBillboardsPerDraw];
+    BillboardConstants constants[kBillboardsPerDraw];
     float viewport[16], world_view[16];
     RigidViewport(s, width, height, viewport);
     for (size_t i = 0; i < instances.size(); ++i) {
         RigidMatrices(s, instances[i].world.data(), viewport, world_view, constants[i].clip);
         Color(instances[i].factor, constants[i].factor);
     }
-    return UploadReused(vc_reuse_, constants, sizeof(Constants) * instances.size(), ringAlign_);
+    return UploadReused(vc_reuse_, constants, sizeof(BillboardConstants) * instances.size(), ringAlign_);
 }
 
 void VulkanBackend::DrawBillboards(State& s, std::span<const uint8_t> indices, const IndexBounds& bounds,
@@ -3845,9 +3865,201 @@ void VulkanBackend::DrawBillboards(State& s, std::span<const uint8_t> indices, c
     DrawGeometry(s, 6, 0, uint32_t(indices.size() / sizeof(uint16_t)), indices.data(), &bounds, CombatEffect::None, instances);
 }
 
+#ifdef NGB_DIRECT3D
+static bool ParticleFadeStage(const State& s) {
+    const auto& t = s.tss[1];
+    return t[kTssColorOp] == 3 && t[kTssColorArg2] == 1 && t[kTssAlphaOp] == 4 &&
+           t[kTssAlphaArg1] == 3 && t[kTssAlphaArg2] == 1 && t[kTssResultArg] != 5 && s.tss[2][kTssColorOp] <= 1;
+}
+
+static bool ParticleTileSampling(const State& s, bool anisotropic) {
+    const auto& t = s.tss[0];
+    return !anisotropic && SimpleState(s,kMDestBlend) == 1 && t[kTssMinFilter] == t[kTssMagFilter] &&
+           (t[kTssMinFilter] == 1 || t[kTssMinFilter] == 2) && t[kTssAddressU] == 1 && t[kTssAddressV] == 1;
+}
+
+static float ParticleSampleBounds(const uint8_t* vertices, const std::array<uint16_t, 4>& indices,
+                                  const float* clip, const Target& target) {
+    float xmin = 1, ymin = 1, xmax = -1, ymax = -1;
+    for (uint16_t index : indices) {
+        float p[3];
+        std::memcpy(p, vertices + 24 * index, sizeof p);
+        auto dot = [&](const float* row) { return p[0]*row[0] + p[1]*row[1] + p[2]*row[2] + row[3]; };
+        const float w = dot(clip + 12);
+        if (!(w > 0)) return INFINITY;
+        const float x = dot(clip) / w, y = dot(clip + 4) / w;
+        if (!std::isfinite(x) || !std::isfinite(y)) return INFINITY;
+        xmin = std::min(xmin, x); xmax = std::max(xmax, x);
+        ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+    }
+    const float dx = std::min(1.f, xmax) - std::max(-1.f, xmin);
+    const float dy = std::min(1.f, ymax) - std::max(-1.f, ymin);
+    if (dx <= 0 || dy <= 0) return 0;
+    return (1 + dx * .5f * target.img.w) * (1 + dy * .5f * target.img.h) * target.samples;
+}
+#endif
+
+static bool ReadOnlyDepthStencil(const State& s) {
+    return (!s.rs[kRsZEnable] || !SimpleState(s,kMZWriteEnable)) &&
+           (!s.rs[kRsStencilEnable] || !(SimpleState(s,kMStencilWriteMask) & 255) ||
+            (StencilOp(s.rs[kRsStencilFail]) == VK_STENCIL_OP_KEEP && StencilOp(SimpleState(s,kMStencilZFail)) == VK_STENCIL_OP_KEEP &&
+             StencilOp(SimpleState(s,kMStencilPass)) == VK_STENCIL_OP_KEEP));
+}
+
+#ifdef NGB_DIRECT3D
+bool VulkanBackend::DrawParticleQuads(State& s, std::span<const ParticleQuadRun> runs,
+                                      std::span<const BillboardInstance> poses) {
+    static const bool debug = std::getenv("NGB_D3D_PSDEBUG") != nullptr;
+    const auto& t = s.tss[0];
+    if (runs.size() < 2 || poses.size() > kBillboardsPerDraw || debug || vis_on_ || trace_ ||
+        IdView() || g_shader_hooks || s.base_vertex || !s.rt.header ||
+        s.rs[kRsFillMode] == 0x1b00 || s.rs[kRsFillMode] == 0x1b01 || !ReadOnlyDepthStencil(s) ||
+        !ModulatesCurrent(t, 2) || t[kTssAlphaKill] == 4 ||
+        t[kTssTextureTransformFlags] || t[kTssTexCoordIndex] || FixedTextureSampleMask(s) != 1 ||
+        (s.tss[1][kTssColorOp] > 1 && (!ParticleFadeStage(s) || s.tss[1][kTssAlphaKill] == 4 ||
+         (s.tss[1][kTssTextureTransformFlags] & 256)))) return false;
+    const auto compare = SimpleState(s,kMAlphaTestEnable) ? Cmp(SimpleState(s,kMAlphaFunc)) : VK_COMPARE_OP_ALWAYS;
+    if (compare != VK_COMPARE_OP_ALWAYS && compare != VK_COMPARE_OP_GREATER) return false;
+    uint32_t width, height;
+    SurfaceSize(s.rt, width, height);
+    if (!width || !height) return false;
+
+    std::array<uint32_t, 4> textures{}, addresses{};
+    unsigned used = 0;
+    size_t instances = 0;
+    for (const auto& r : runs) {
+        if (!r.count || r.count > poses.size() - instances || r.slot > used) return false;
+        instances += r.count;
+        if (r.slot == used) {
+            TextureDesc desc;
+            if (used == textures.size() || !Describe(r.texture, desc) || !Format(desc.format).compressed ||
+                desc.cube || desc.depth != 1) return false;
+            // A second interpretation of one allocation can replace its image during binding.
+            const auto end = addresses.begin() + used;
+            if (std::find(addresses.begin(), end, desc.data) != end) return false;
+            addresses[used] = desc.data;
+            textures[used++] = r.texture;
+        } else if (r.texture != textures[r.slot]) return false;
+    }
+    if (instances != poses.size()) return false;
+
+    auto& batch = particle_geometry_;
+    float viewport[16], world_view[16];
+    RigidViewport(s, width, height, viewport);
+    bool have_clip = false;
+    if (used > 1) {
+        auto target = targets_.find(uint64_t(s.rt.data) << 1);
+        if (target == targets_.end()) return false;
+        const auto& rt = target->second;
+        // Bound the extra fragment work per strip draw removed, in samples at the current render resolution.
+        float remaining = 512.f * float(runs.size() - 1);
+        if (double(rt.img.w) * rt.img.h * rt.samples * poses.size() > remaining) {
+            size_t i = 0;
+            for (const auto& r : runs) {
+                const auto* source = ResourceHost(r.stream.vb);
+                for (unsigned k = 0; k < r.count; ++k, ++i) {
+                    auto* clip = batch.constants[i].clip;
+                    RigidMatrices(s, poses[i].world.data(), viewport, world_view, clip);
+                    remaining -= ParticleSampleBounds(source, r.indices, clip, rt);
+                    if (remaining < 0) return false;
+                }
+            }
+            have_clip = true;
+        }
+    }
+    batch.views.fill(VK_NULL_HANDLE);
+    batch.texture_count = used;
+    batch.base_level = !aniso_level_ && t[kTssMinFilter] == t[kTssMagFilter] &&
+                       (t[kTssMinFilter] == 1 || t[kTssMinFilter] == 2);
+    batch.tile_slots = 0;
+    batch.transparent_regions = false;
+    uint32_t empty_slots = 0;
+    for (unsigned i = 0; i < used; ++i) {
+        TexInfo info{};
+        bool target = false;
+        const Tex* image = nullptr;
+        batch.views[i] = BindTexture(s, 0, info, target, &image, textures[i]);
+        if (!batch.views[i] || target || info.rect || info.shadow || info.flags) return false;
+        batch.base_level &= image && image->img.view == batch.views[i] && image->img.levels == 1;
+        if (compare == VK_COMPARE_OP_ALWAYS && image && image->img.view == batch.views[i] && image->alpha_tiles.transparent_regions) {
+            batch.transparent_regions = true;
+            if (image->alpha_tiles.sparse && image->img.levels == 1 && ParticleTileSampling(s, aniso_level_ != 0)) {
+                batch.tile_slots |= 1u << i;
+                batch.tiles[i] = image->alpha_tiles.words;
+                if (image->alpha_tiles.empty) empty_slots |= 1u << i;
+            }
+        }
+    }
+    // The input assembler still fetches the Xbox position, packed colour and UV.
+    // Two degenerate indices join each four-vertex strip without changing winding.
+    static constexpr auto strip = [] {
+        std::array<uint16_t, 6 * kBillboardsPerDraw - 2> out{};
+        unsigned k = 0;
+        for (unsigned i = 0; i < kBillboardsPerDraw; ++i) {
+            if (i) { out[k++] = 4*i - 1; out[k++] = 4*i; }
+            for (unsigned j = 0; j < 4; ++j) out[k++] = 4*i + j;
+        }
+        return out;
+    }();
+    auto& mesh = batch.mesh;
+    mesh.strip = mesh.index16 = true;
+    mesh.index_src = strip.data();
+    mesh.buffer_count = 1;
+    constexpr uint32_t stride = sizeof(ParticleGeometry::Vertex);
+    mesh.regs = (1u<<0) | (1u<<3) | (1u<<9) | (1u<<15);
+    mesh.elements[0] = {DXGI_FORMAT_R32G32B32_FLOAT, 0, 0};
+    mesh.elements[3] = {DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12};
+    mesh.elements[9] = {DXGI_FORMAT_R32G32_FLOAT, 0, 16};
+    mesh.elements[15] = {DXGI_FORMAT_R32_FLOAT, 0, 24};
+
+    const bool fade = ParticleFadeStage(s);
+#ifdef NGB_RIGID_CLIP
+    const bool cull_single = !ContinuousGlowEnabled();
+#endif
+    unsigned seen = 0, visible = 0;
+    for (const auto& r : runs) {
+        const auto* source = ResourceHost(r.stream.vb);
+        for (unsigned repeat = 0; repeat < r.count; ++repeat) {
+            const auto& pose = poses[seen++];
+            if ((empty_slots & (1u << r.slot)) || (fade && !(pose.factor >> 24))) continue;
+            auto* vertices = batch.vertices.data() + 4 * visible;
+            for (unsigned j = 0; j < 4; ++j) {
+                std::memcpy(vertices[j].xbox.data(), source + 24 * r.indices[j], vertices[j].xbox.size());
+                vertices[j].instance_slot = float(4 * visible + r.slot);
+            }
+            auto& constants = batch.constants[visible];
+            if (!have_clip) RigidMatrices(s, pose.world.data(), viewport, world_view, constants.clip);
+            else if (visible != seen - 1) std::memcpy(constants.clip, batch.constants[seen - 1].clip, sizeof constants.clip);
+#ifdef NGB_RIGID_CLIP
+            // The original single-strip draw rejects offscreen geometry on the CPU.
+            // Reuse the same clip matrix for culling and the eventual GPU upload.
+            if (r.count == 1 && cull_single) {
+                mesh.buffers[0] = {reinterpret_cast<const uint8_t*>(vertices), 4 * stride, stride};
+                if (OutsideRigidClip(mesh, constants.clip)) continue;
+            }
+#endif
+            Color(pose.factor, constants.factor);
+            ++visible;
+        }
+    }
+    poses.back().Apply(s);
+    if (visible) {
+        mesh.vertex_count = 4 * visible;
+        mesh.index_count = 6 * visible - 2;
+        mesh.buffers[0] = {reinterpret_cast<const uint8_t*>(batch.vertices.data()), mesh.vertex_count * stride, stride};
+        s.textures[0] = runs.front().texture;
+        s.streams[0] = runs.front().stream;
+        DrawGeometry(s, 6, 0, mesh.index_count, nullptr, nullptr, CombatEffect::None, poses, 0, &batch);
+    }
+    s.textures[0] = runs.back().texture;
+    s.streams[0] = runs.back().stream;
+    return true;
+}
+#endif
+
 void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
                                  const IndexBounds* bounds, CombatEffect effect, std::span<const BillboardInstance> instances,
-                                 uint64_t index_version) {
+                                 uint64_t index_version, ParticleGeometry* particles) {
 #ifdef NGB_COMBAT_PERF
     // Rotate selection over frames; CPU clock excludes time blocked in the driver.
     struct Sample {uint64_t &wall,&cpu,t,c;~Sample(){if(t){wall+=(ngb_elapsed_ns()-t)/1000;
@@ -3858,14 +4070,15 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
 #endif
     if (!pk_given_) CapturePeek(s, pk_);
     st_.draws++;
-    if (!Assemble(s, prim, start, count, indices, asm_, bounds)) { st_.noasm++; return; }
+    if (!particles && !Assemble(s, prim, start, count, indices, asm_, bounds)) { st_.noasm++; return; }
 #ifdef NGB_DIRECT3D
     MaybeSubmit(s);
 #endif
-    int glow_stage = ClassifyGlowTarget(s,asm_,count);
+    Assembled& geometry = particles ? particles->mesh : asm_;
+    int glow_stage = ClassifyGlowTarget(s,geometry,count);
     bool history = false;
     if ((effect == CombatEffect::HistoryCapture || effect == CombatEffect::HistoryComposite) &&
-        !vis_on_ && prim == 6 && count == 4 && asm_.pretransformed && s.vs_handle == 0x144 && !s.ps &&
+        !vis_on_ && prim == 6 && count == 4 && geometry.pretransformed && s.vs_handle == 0x144 && !s.ps &&
         !s.rs[kRsZEnable] && !s.rs[kRsStencilEnable] && SimpleState(s,kMBlendEnable) &&
         SimpleState(s,kMBlendOp) == 0x8006 && s.tss[1][kTssColorOp] == 1) {
         uint32_t w,h;
@@ -3883,7 +4096,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     // identity on all four channels; this producer has no depth/stencil writes.
     if (history && effect == CombatEffect::HistoryComposite && !IdView() &&
         s.tss[0][kTssColorOp] == 4 && s.tss[0][kTssAlphaOp] == 4 && s.tss[0][kTssAlphaArg1] == 2 &&
-        s.tss[0][kTssAlphaArg2] == 0 && s.tss[0][kTssResultArg] != 5 && CombatQuadIsInvisible(asm_))
+        s.tss[0][kTssAlphaArg2] == 0 && s.tss[0][kTssResultArg] != 5 && CombatQuadIsInvisible(geometry))
         return;
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.zs.header && s.rs[kRsZEnable] | s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
@@ -3900,13 +4113,13 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     Assembled spark_assembled;
     bool spark_quad=false;
     if (rt && rt->gw>=640 && rt->gh>=448 && SparkFixEnabled() && SparkAspect()>16.0/9.0 &&
-        SparkEndpoints(s,prim,count,asm_,spark_ends)) {
+        SparkEndpoints(s,prim,count,geometry,spark_ends)) {
         // Match the original hardware line-width clamp at this actual target scale.
         float scale=sy;
         float width=wide_lines_?std::clamp(Bits(s.rs[kRsLineWidth])*scale*SparkWidth(),1.0f,line_max_)/scale:1.0f/scale;
         spark_quad=ExpandSpark(s,spark_ends,float(SparkAspect()/(16.0/9.0)),width,spark_vertices,spark_assembled);
     }
-    Assembled& a=spark_quad?spark_assembled:asm_;
+    Assembled& a=spark_quad?spark_assembled:geometry;
     rt_draws_[s.rt.data]++;
 #ifdef NGB_RIGID_CLIP
     // Keep game visibility reports and optional glow passes intact. Vertices
@@ -3959,6 +4172,11 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     draw_feedback_ready_ = false;
     for (int i = 0; i < 4; i++) {
         if (!(sample_mask & (1u << i))) continue;
+        if (particles && i == 0) {
+            views[0] = particles->views[0];
+            info[0].kind = kTex2D;
+            continue;
+        }
         int shared = -1;
         for (int j = 0; j < i; j++)
             if (from_target[j] && s.textures[i] == s.textures[j]) { shared = j; break; }
@@ -3970,10 +4188,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     }
     draw_rt_ = nullptr;
     auto read_only_depth_stencil = [&] {
-        return !ds || ((!s.rs[kRsZEnable] || !SimpleState(s,kMZWriteEnable)) &&
-            (!s.rs[kRsStencilEnable] || !(SimpleState(s,kMStencilWriteMask) & 255) ||
-             (StencilOp(s.rs[kRsStencilFail]) == VK_STENCIL_OP_KEEP && StencilOp(SimpleState(s,kMStencilZFail)) == VK_STENCIL_OP_KEEP &&
-              StencilOp(SimpleState(s,kMStencilPass)) == VK_STENCIL_OP_KEEP)));
+        return !ds || ReadOnlyDepthStencil(s);
     };
     const auto dest_blend = SimpleState(s,kMDestBlend);
     const auto alpha_compare = SimpleState(s,kMAlphaTestEnable) ? Cmp(SimpleState(s,kMAlphaFunc)) : VK_COMPARE_OP_ALWAYS;
@@ -4034,9 +4249,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
 #ifdef NGB_DIRECT3D
     // A normalized image modulates an unlit vertex colour. The optional second
     // stage only scales alpha. Fixed-function fog still uses its interpolated factor.
-    const bool fade = t1[kTssColorOp] == 3 && t1[kTssColorArg2] == 1 &&
-        t1[kTssAlphaOp] == 4 && t1[kTssAlphaArg1] == 3 && t1[kTssAlphaArg2] == 1 &&
-        t1[kTssResultArg] != 5 && s.tss[2][kTssColorOp] <= 1;
+    const bool fade = ParticleFadeStage(s);
     if (!s.ps && !(s.vs_handle & 1u) && !a.pretransformed && a.topology == Topology::Triangles &&
         s.rs[kRsZEnable] && !s.rs[kRsLighting] &&
         (!s.rs[kRsSpecularEnable] || !(a.regs & (1u << 4))) && !trace_ && !psdbg && !g_shader_hooks &&
@@ -4050,10 +4263,10 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         unlit = faded ? CombatPixel::FadedAdditive : CombatPixel::UnlitAdditive;
         if (alpha_compare == VK_COMPARE_OP_GREATER)
             unlit = faded ? CombatPixel::FadedGreater : CombatPixel::UnlitGreater;
-        else if (dest_blend == 1 && first_static && first_static->img.view == views[0] && first_static->alpha_tiles.sparse &&
-            first_static->img.levels == 1 && !aniso_level_ && t0[kTssMinFilter] == t0[kTssMagFilter] &&
-            (t0[kTssMinFilter] == 1 || t0[kTssMinFilter] == 2) &&
-            t0[kTssAddressU] == 1 && t0[kTssAddressV] == 1) {
+        else if (particles && particles->tile_slots) {
+            unlit = faded ? CombatPixel::SparseFadedAdditive : CombatPixel::SparseAdditive;
+        } else if (first_static && first_static->img.view == views[0] && first_static->alpha_tiles.sparse &&
+                   first_static->img.levels == 1 && ParticleTileSampling(s, aniso_level_ != 0)) {
             sparse_alpha = &first_static->alpha_tiles;
             if (sparse_alpha->empty) return;
             unlit = faded ? CombatPixel::SparseFadedAdditive : CombatPixel::SparseAdditive;
@@ -4073,6 +4286,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     if (!instances.empty()) {
         billboard_samples = FixedTextureSampleMask(s);
         fk.light |= kBillboardInstances;
+        if (particles) fk.light |= kPackedParticleQuads;
         // Use the default two-component coordinates for unread stages so stale
         // generation and projection modes share the same shader and pipeline.
         for (unsigned i = 0; i < s.tss.size(); ++i)
@@ -4248,7 +4462,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         pk = {};
         pk.combat = unlit;
         pk.tex[0].kind = kTex2D;
-        if (a.vertex_count == 4 || sparse_alpha)
+        if (a.vertex_count == 4 || particles || sparse_alpha)
             pk.shared_inputs = SharedUnlitInputs(a, !s.rs[kRsFogEnable]);
 #ifdef NGB_RIGID_CLIP
         if (a.vertex_count == 4 && instances.empty() && !fk.blend && s.rs[kRsFogEnable] && s.rs[kRsFogTableMode] == 3) {
@@ -4268,13 +4482,20 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             pk.shared_inputs |= kBlackFog;
         // The sampler has already applied the requested filter. Zero alpha
         // leaves every destination channel untouched under this blend state.
-        if (!sparse_alpha && alpha_compare == VK_COMPARE_OP_ALWAYS && first_static &&
-            first_static->img.view == views[0] && first_static->alpha_tiles.transparent_regions)
+#ifdef NGB_DIRECT3D
+        if ((particles && particles->transparent_regions && !particles->tile_slots) ||
+            (!sparse_alpha && alpha_compare == VK_COMPARE_OP_ALWAYS && first_static &&
+             first_static->img.view == views[0] && first_static->alpha_tiles.transparent_regions))
             pk.shared_inputs |= kRejectZeroAlpha;
+#endif
         pk.skip_alpha_test = alpha_compare == VK_COMPARE_OP_ALWAYS;
         pk.instance_factor = !instances.empty() &&
             (unlit == CombatPixel::FadedAdditive || unlit == CombatPixel::SparseFadedAdditive ||
              unlit == CombatPixel::FadedGreater);
+        if (particles && particles->texture_count > 1) {
+            pk.instance_factor = particles->texture_count == 2 ? kParticleTwoTextureSlots : kParticleTextureSlots;
+            if (particles->base_level) pk.instance_factor |= kParticleBaseLevel;
+        }
     }
 #ifdef NGB_DIRECT3D
     // Untextured fixed-function lines select the interpolated diffuse colour.
@@ -4400,7 +4621,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     k.blend = SimpleState(s, kMBlendEnable) != 0;
 #ifdef NGB_COMBAT_PERF
     if(cp_on){cp.targets+=cp.last_rt!=s.rt.data;cp.last_rt=s.rt.data;cp.small+=rt && rt->gw<640;
-        cp.blend+=k.blend;cp.indices+=asm_.index_count;}
+        cp.blend+=k.blend;cp.indices+=a.index_count;}
 #endif
     if (k.blend) {
         k.src = SimpleState(s, kMSrcBlend);
@@ -4969,7 +5190,8 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
 #endif
     const bool uses_vc = !unlit_mesh || !instances.empty();
     VkDeviceSize vc = 0;
-    if (!instances.empty()) vc = UploadBillboards(s, gw, gh, instances);
+    if (particles) vc = UploadReused(vc_reuse_, particles->constants.data(), (a.vertex_count / 4) * sizeof(BillboardConstants), ringAlign_);
+    else if (!instances.empty()) vc = UploadBillboards(s, gw, gh, instances);
     else if (points && !prog) {   // the point sizes for PointHlsl, in registers fixed function leaves unused
         auto v = s.vsc;
         float vh = s.viewport.h > 0 ? float(s.viewport.h) : float(gh);
@@ -5004,6 +5226,14 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         }
     }
     if (sparse_alpha) std::memcpy(&c.uvc[2], sparse_alpha->words.data(), sizeof(sparse_alpha->words));
+    if (particles && particles->tile_slots && particles->texture_count == 1) {
+        std::memcpy(&c.uvc[2], particles->tiles[0].data(), sizeof particles->tiles[0]);
+    } else if (particles && particles->tile_slots) {
+        // Fixed-function unlit particles leave the programmable combiner constants free.
+        for (unsigned i = 0; i < particles->tiles.size(); ++i)
+            if (particles->tile_slots & (1u << i)) std::memcpy(&c.pc[2*i], particles->tiles[i].data(), sizeof particles->tiles[i]);
+        c.pc[8][0] = std::bit_cast<float>(particles->tile_slots);
+    }
     bool id_opaque = !a.pretransformed && k.zen && k.zwrite && !k.blend && a.topology == Topology::Triangles &&
                      rt && rt->gw >= 640;
     bool id_dumping = !dump_dir_.empty() && presents_ + 1 >= dump_from_ && presents_ + 1 < dump_from_ + dump_count_;
@@ -5103,7 +5333,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             smp[i] = {bump_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             continue;
         }
-        VkImageView v = views[i];
+        VkImageView v = particles ? particles->views[i] : views[i];
         if (!v) v = info[i].kind == kTexCube ? nullcube_.view : null2d_.view;
         img[i] = {VK_NULL_HANDLE, v,
                   info[i].shadow ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -5213,7 +5443,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         d_.vkCmdBeginQuery(cmd_, vis_pool_[slot_], visq, shared_ ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     }
     // Sparse Xbox indices are gathered into a non-indexed stream by Assemble.
-    const uint32_t instance_count = instances.empty() ? 1u : uint32_t(instances.size());
+    const uint32_t instance_count = instances.empty() || particles ? 1u : uint32_t(instances.size());
     if (a.index_count) {
         d_.vkCmdBindIndexBuffer(cmd_, index_buf, ioff, a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         d_.vkCmdDrawIndexed(cmd_, a.index_count, instance_count, 0, a.base_vertex, 0);
