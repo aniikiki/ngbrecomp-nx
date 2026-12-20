@@ -1,6 +1,6 @@
 # Ninja Gaiden Black · Nintendo Switch 版
 
-这是原版 Xbox《忍者龙剑传 Black》的非官方 Switch 移植版，基于 [Ninja Gaiden Black Recompiled](https://github.com/gamboozino/ngbrecomp)，通过 Switch 的 Homebrew Menu 启动。Switch 适当超频后，主游戏在大多数场景下能以 **720p 60 FPS** 稳定运行。一次实机测试中，开场演示第一段释放忍法时帧率曾短暂降至 58 FPS。
+这是原版 Xbox《忍者龙剑传 Black》的非官方 Switch 移植版，基于 [Ninja Gaiden Black Recompiled](https://github.com/gamboozino/ngbrecomp)，通过 Switch 的 Homebrew Menu 启动。Switch 适当超频后，主游戏在大多数场景下能以 **720p 60 FPS** 稳定运行（开场的演示动画的平均帧率在59帧以上）。
 
 ## 首次安装
 
