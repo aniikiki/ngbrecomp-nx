@@ -24,8 +24,8 @@ std::unordered_map<uint32_t, std::shared_ptr<PlannedPixel>> g_ps;''')
  for k,tail in [('g_state.ps = nullptr;','active_pixel_plan=nullptr;'),('g_state.ps = ps;','active_pixel_plan=ps.get();'),('g_state = gpu::State{};','active_pixel_plan=nullptr;')]:
     assert k in s;s=s.replace(k,k+tail)
  k='gpu::ApplyPixelConstants(g_state, reg, n);';assert s.count(k)==1
- return s.replace(k,'''static const bool control=std::getenv("NGB_PIXEL_PLAN_CONTROL")!=nullptr;
-        static const bool check=std::getenv("NGB_PIXEL_PLAN_VERIFY")!=nullptr;
+ return s.replace(k,'''static const bool control=ngb_diagnostic_env("NGB_PIXEL_PLAN_CONTROL")!=nullptr;
+        static const bool check=ngb_diagnostic_env("NGB_PIXEL_PLAN_VERIFY")!=nullptr;
         if(!control && n==1 && reg<8 && active_pixel_plan && g_state.ps.get()==active_pixel_plan){
             auto apply=[&](){
                 auto num=active_pixel_plan->len[reg];

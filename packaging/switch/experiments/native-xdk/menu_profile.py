@@ -39,6 +39,10 @@ int ngb_is_menu_profile(void)
 }
 '''
     src = output / 'menu-profile.c'
+    dispatch = [i for i, path in enumerate(link) if Path(path).name in ('dispatch.o', 'retained-dispatch.o')]
+    player = bool(dispatch)
+    if player:
+        header = header.replace('"recomp_funcs.h"', '"direct/player_calls.h"')
     src.write_text(header + body)
     cc = compile_command.copy()
     cc[1:1] = ['-I' + str(runtime), '-include', str(runtime / 'switch_guest_regs.h'),
@@ -51,7 +55,8 @@ int ngb_is_menu_profile(void)
 
     # The PGO unit calls its own serializer. Weaken that symbol in a private
     # copy and retain a second name for all other saves to call directly.
-    i = next(i for i, x in enumerate(link) if x.endswith('recomp_0028.c.o'))
+    # The player's clean serializer belongs to the recompiled dispatch group.
+    i, = dispatch or [i for i, x in enumerate(link) if x.endswith('recomp_0028.c.o')]
     original = 'ngb_reg_sub_0030F9D0'
     retained = output / 'profile-recomp_0028.c.o'
     subprocess.run([str(objcopy), '--add-symbol', 'ngb_retail_profile_encoder=.text.sub_0030F9D0:0,global,function',

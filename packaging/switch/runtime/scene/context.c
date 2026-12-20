@@ -67,9 +67,13 @@ void glo_readpixels(GLenum format,GLenum type,unsigned bpp,unsigned pitch,unsign
     glGetIntegerv(GL_PACK_ROW_LENGTH,&old_length);
     glPixelStorei(GL_PACK_ALIGNMENT,1);
     glPixelStorei(GL_PACK_ROW_LENGTH,pitch/bpp);
+#ifndef NGB_FAULT_ONLY
     uint64_t start = ngb_elapsed_ns();
+#endif
     glReadPixels(0,0,w,h,format,type,dst);
+#ifndef NGB_FAULT_ONLY
     ngb_scene_count_readback((size_t)w*h*bpp, ngb_elapsed_ns() - start);
+#endif
     glPixelStorei(GL_PACK_ALIGNMENT,old_align);
     glPixelStorei(GL_PACK_ROW_LENGTH,old_length);
     if(flip) {

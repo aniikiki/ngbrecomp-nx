@@ -8,7 +8,9 @@ constexpr uint32_t kNativeDeviceBytes = 0x24A8;
 constexpr uint32_t kNativePushBytes = 1024 * 1024;
 uint32_t native_push, native_read, native_lights, native_back, native_front, native_depth;
 uint32_t native_prim, native_callback, native_last_report, native_draws, native_frames;
+#ifndef NGB_FAULT_ONLY
 uint32_t native_completed_draws;
+#endif
 uint64_t native_vblank_due;
 NativeFramePacer native_pacer;
 bool native_flushing, native_polling;
@@ -20,19 +22,23 @@ uint32_t native_scratch, native_scratch_bytes;
 uint32_t native_callback_data, native_vblanks, native_present_blank;
 struct NativeCallback { uint32_t function, argument, fence, report; };
 std::deque<NativeCallback> native_callbacks;
+#ifdef NGB_FAULT_ONLY
+inline void NativeResourceTrace(uint32_t, uint32_t) {}
+#else
 uint64_t native_calls[D3DF_COUNT]{};
 std::unordered_map<uint32_t, uint64_t> native_helper_calls;
 uint32_t native_current_fn;
 struct NativeResourceEvent { uint32_t frame, call, action, common, data; };
 std::unordered_map<uint32_t, std::deque<NativeResourceEvent>> native_resource_events;
 void NativeResourceTrace(uint32_t p, uint32_t action) {
-    static const bool on = std::getenv("NGB_NATIVE_RESOURCE_TRACE") != nullptr;
+    static const bool on = ngb_diagnostic_env("NGB_NATIVE_RESOURCE_TRACE") != nullptr;
     if (!on || !p) return;
     auto& q = native_resource_events[p];
     if (q.size() == 24) q.pop_front();
     q.push_back({native_frames, native_current_fn, action, R32(p), R32(p + 4)});
 }
 
+#endif
 extern "C" uint32_t ngb_contiguous_allocate(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int ngb_contiguous_free(uint32_t);
 extern "C" void ngb_pad_flip(void);
@@ -160,8 +166,10 @@ void NativeDestroy(uint32_t resource) {
     if (owns_data && data && !ngb_contiguous_free(data | 0x80000000u)) {
         std::fprintf(stderr, "[NATIVE-XDK] release header=%08x common=%08x data=%08x parent=%08x\n",
                      resource, common, data, parent);
+#ifndef NGB_FAULT_ONLY
         for (const auto& e : native_resource_events[resource])
             std::fprintf(stderr,"[RESOURCE] f=%u call=%x action=%u common=%08x data=%08x\n",e.frame,e.call,e.action,e.common,e.data);
+#endif
         ngb_stop("native resource data release failed", data);
     }
     ngb_graphics_guest_call(0x0032d01a, &resource, 1);
@@ -318,7 +326,9 @@ void NativeCreate(uint32_t params, uint32_t out) {
     ngb_scanout_mode(0x0802020e, 0x12, ((width * 4 + 63) & ~63u), R32(native_back + 4));
     native_vblank_due = ngb_elapsed_ns() + 16666667;
     native_pacer = {};
+#ifndef NGB_FAULT_ONLY
     std::fprintf(stderr, "[NATIVE-XDK] created %ux%u, original D3D bodies disabled\n", width, height);
+#endif
 }
 
 inline void NativeFlush();
@@ -629,9 +639,11 @@ bool NativeCall(int fn, Call c, bool prepared_line = false) {
     }
     NativeDiagScope diag(diag_kind);
 #endif
+#ifndef NGB_FAULT_ONLY
     struct Scope { uint32_t saved = native_current_fn; ~Scope() { native_current_fn = saved; } } scope;
     native_current_fn = d3d_funcs[fn].va;
     ++native_calls[fn];
+#endif
     uint32_t ret = 0, result = 0;
     bool returns = false, translate = true;
     if (fn != D3DF_Direct3D_CreateDevice) NativeFlush();
@@ -836,11 +848,17 @@ bool NativeCall(int fn, Call c, bool prepared_line = false) {
             std::memcpy(HostPtr(native_callback_data, sizeof data), data, sizeof data);
             ngb_graphics_callback(cb, native_callback_data);
         }
+#ifdef NGB_FAULT_ONLY
+        ngb_pad_flip();
+#else
         ngb_pad_flip(); ngb_scene_native_present(native_draws);
         swap_diag.Finish(native_vblanks, native_draws);
         native_completed_draws = native_draws; native_draws = 0;
+#endif
         NativePoll(); returns = true;
+#ifndef NGB_FAULT_ONLY
         if (!(native_frames % 120)) std::fprintf(stderr, "[NATIVE-XDK] frames=%u callbacks_pending=%zu original_bodies=0\n", native_frames, native_callbacks.size());
+#endif
         break;
     }
     case D3DF_CDevice_SetStateVB: ret = 8; break;
@@ -862,7 +880,9 @@ bool NativeCall(int fn, Call c, bool prepared_line = false) {
 
 bool NativeHelper(uint32_t address, Call c) {
     NativeDiagScope diag(ND_HELPER);
+#ifndef NGB_FAULT_ONLY
     ++native_helper_calls[address];
+#endif
     NativeFlush();
     uint32_t ret = 0;
     switch (address) {
@@ -925,6 +945,7 @@ bool NativeHelper(uint32_t address, Call c) {
     return true;
 }
 
+#ifndef NGB_FAULT_ONLY
 extern "C" void ngb_d3d_native_report(void) {
     if (!ngb_d3d_native_enabled()) return;
     for (unsigned i = 0; i < D3DF_COUNT; ++i)
@@ -933,3 +954,5 @@ extern "C" void ngb_d3d_native_report(void) {
     for (auto [address, calls] : native_helper_calls)
         std::fprintf(stderr, "[NATIVE-HELPER] %08x %llu\n", address, (unsigned long long)calls);
 }
+
+#endif

@@ -1,3 +1,4 @@
+#include "diagnostic_env.h"
 #ifdef NGB_PLAYER_BUILD
 extern "C" void ngb_switch_frame(void);
 #endif
@@ -136,7 +137,9 @@ gpu::State g_state;
 // All guest fibers share one host thread. A nested draw can invalidate a
 // ticket; the interrupted call then emits its original packet in full.
 uint32_t captured_index_stack;
+#ifndef NGB_FAULT_ONLY
 uint64_t compact_draws, compact_indices;
+#endif
 bool native_mesh_coherent;
 uint32_t native_mesh_changed = ~0u;
 uint64_t native_mesh_revision;
@@ -146,7 +149,9 @@ void MarkLightWrite(uint32_t slot) {
     native_light_end = std::max(native_light_end, slot + 1);
 }
 unsigned native_model_depth;
+#ifndef NGB_FAULT_ONLY
 uint64_t native_mesh_attempts, native_mesh_batches, native_mesh_draws, native_mesh_syncs, native_mesh_reused;
+#endif
 extern uint32_t native_draws;
 #include "native_simple.inc"
 #endif
@@ -369,7 +374,7 @@ void SyncOwnedState(uint32_t address) {
         SyncDeferred();
         native_mesh_coherent = true;
     }
-    static const bool verify = std::getenv("NGB_NATIVE_MESH_VERIFY") != nullptr;
+    static const bool verify = ngb_diagnostic_env("NGB_NATIVE_MESH_VERIFY") != nullptr;
     if (verify) {
         gpu::State saved = g_state;
         uint32_t changes = native_mesh_changed;
@@ -410,7 +415,7 @@ std::shared_ptr<gpu::VertexShader> ReadVertexShader(uint32_t decl, uint32_t func
         vs->program_type = hdr & 0xFFFF;
         uint32_t n = hdr >> 16;
         for (uint32_t i = 0; i < n * 4; i++) vs->program.push_back(R32(func + 4 + i * 4));
-        static const bool vplog = std::getenv("NGB_D3D_VPLOG") != nullptr;   // debugging: where the vertex programs come from
+        static const bool vplog = ngb_diagnostic_env("NGB_D3D_VPLOG") != nullptr;   // debugging: where the vertex programs come from
         if (vplog)
             std::fprintf(stderr, "[VP] func %08X n %u first %08X %08X %08X %08X\n", func, n, n ? vs->program[0] : 0,
                          n ? vs->program[1] : 0, n ? vs->program[2] : 0, n ? vs->program[3] : 0);
@@ -467,7 +472,7 @@ void Draw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
     if (nolight) SetDrawWord(g_state.rs[gpu::kRsLighting], 0, Groups::RenderStates);
     static bool nofog = std::getenv("NGB_D3D_NOFOG") != nullptr;       // debugging
     if (nofog) SetDrawWord(g_state.rs[gpu::kRsFogEnable], 0, Groups::RenderStates);
-    static int fogn = std::getenv("NGB_D3D_FOGLOG") ? 1 : 0;
+    static int fogn = ngb_diagnostic_env("NGB_D3D_FOGLOG") ? 1 : 0;
     static uint32_t fog_last[5];
     uint32_t fog_now[5] = { g_state.rs[gpu::kRsFogEnable], g_state.rs[gpu::kRsFogStart], g_state.rs[gpu::kRsFogEnd],
                             g_state.rs[gpu::kRsFogColor], g_state.rs[gpu::kRsFogTableMode] };
@@ -504,7 +509,9 @@ void Draw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
             g_backend->Draw(g_state, prim, start, count, indices, nullptr, effect);
     }
 #ifdef NGB_DIRECT3D
+#ifndef NGB_FAULT_ONLY
     if (ngb_d3d_native_enabled()) native_draws += quads.empty() ? 1 : uint32_t(quads.size());
+#endif
     if (measure) ngb_direct_draw_time(record_start - start_ns, ngb_elapsed_ns() - record_start);
 #endif
 }
@@ -647,8 +654,8 @@ bool Before(int fn, Call c, bool prepared_line = false) {
     // the render list walk (sub_00308D50, returning to 0x308D6F) called it (the vertex dump, the section pull)
     // Only the optional draw dumps, ID colours and traces consume the guest stack.
 #ifdef NGB_DIRECT3D
-    static const bool inspect_stack = std::getenv("NGB_D3D_DUMP") || std::getenv("NGB_D3D_IDVIEW") ||
-                                      std::getenv("NGB_TRACE_FILE") || std::getenv("NGB_D3D_STEP");
+    static const bool inspect_stack = ngb_diagnostic_env("NGB_D3D_DUMP") || ngb_diagnostic_env("NGB_D3D_IDVIEW") ||
+                                      ngb_diagnostic_env("NGB_TRACE_FILE") || ngb_diagnostic_env("NGB_D3D_STEP");
 #else
     constexpr bool inspect_stack = true;
 #endif
@@ -862,7 +869,8 @@ bool Before(int fn, Call c, bool prepared_line = false) {
         g_state.zs = SurfaceOf(c.a(1));
         uint32_t w, h;
         gpu::SurfaceSize(g_state.rt, w, h);
-        static int rtlog = std::getenv("NGB_D3D_RTLOG") ? 400 : 0;   // debugging: the targets as they are set
+#ifndef NGB_FAULT_ONLY
+        static int rtlog = ngb_diagnostic_env("NGB_D3D_RTLOG") ? 400 : 0;   // debugging: the targets as they are set
         if (rtlog > 0) {
             uint32_t zw = 0, zh = 0;
             gpu::SurfaceSize(g_state.zs, zw, zh);
@@ -872,6 +880,7 @@ bool Before(int fn, Call c, bool prepared_line = false) {
                              c.a(0), g_state.rt.data, g_state.rt.format, w, h, c.a(1), g_state.zs.data, g_state.zs.format, zw, zh);
             }
         }
+#endif
         g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
         uint32_t f = g_state.zs.header ? (g_state.zs.format >> 8) & 0xFF : 0x2E;
         g_state.zscale = f == 0x2C || f == 0x30 ? 65535.0f : 16777215.0f;
@@ -884,12 +893,14 @@ bool Before(int fn, Call c, bool prepared_line = false) {
         std::memcpy(&mn, HostPtr(v + 16), 4);
         std::memcpy(&mx, HostPtr(v + 20), 4);
         g_state.viewport = {R32(v), R32(v + 4), R32(v + 8), R32(v + 12), mn, mx};
-        static int vplog = std::getenv("NGB_D3D_RTLOG") ? 400 : 0;
+#ifndef NGB_FAULT_ONLY
+        static int vplog = ngb_diagnostic_env("NGB_D3D_RTLOG") ? 400 : 0;
         if (vplog > 0 && (g_state.viewport.w <= 256 || !g_state.rt.data)) {
             vplog--;
             std::fprintf(stderr, "[RT] SetViewport %u %u %u %u z %g..%g (rt data %08X)\n", g_state.viewport.x, g_state.viewport.y,
                          g_state.viewport.w, g_state.viewport.h, mn, mx, g_state.rt.data);
         }
+#endif
         // clamped to the target, as the XDK does: SetRenderTarget sets a 0x7FFFFFFF square
         uint32_t w, h;
         gpu::SurfaceSize(g_state.rt, w, h);
@@ -911,7 +922,7 @@ bool Before(int fn, Call c, bool prepared_line = false) {
         MarkDrawState(Groups::LightsAndOffset);
         g_state.ss_offset_x = c.af(0);
         g_state.ss_offset_y = c.af(1);
-        static const bool sslog = std::getenv("NGB_D3D_SSLOG") != nullptr;
+        static const bool sslog = ngb_diagnostic_env("NGB_D3D_SSLOG") != nullptr;
         if (sslog) {
             static float lx = -1e9f, ly = -1e9f;
             if (g_state.ss_offset_x != lx || g_state.ss_offset_y != ly)
@@ -974,7 +985,7 @@ bool Before(int fn, Call c, bool prepared_line = false) {
                             c.a(4) ? static_cast<const uint8_t*>(HostPtr(c.a(4))) : nullptr);
         break;
     case D3DF_D3DDevice_Swap:
-        static const bool aspectlog = std::getenv("NGB_ASPECT_LOG") != nullptr;
+        static const bool aspectlog = ngb_diagnostic_env("NGB_ASPECT_LOG") != nullptr;
         if (aspectlog) {   // debugging: the projection's aspect (m22 / m11)
             static unsigned n;
             const auto& m = g_state.transforms[3];
@@ -1121,9 +1132,13 @@ void Start() {
     if (g_backend && (thread ? std::strcmp(thread, "0") != 0 : ngb_pc_setting(30) != 0)) {
         g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
         __atomic_store_n(&ngb_render_threaded, 1, __ATOMIC_RELAXED);
+#ifndef NGB_FAULT_ONLY
         std::fprintf(stderr, "[D3D] drawing from a recording of the calls\n");
+#endif
     }
+#ifndef NGB_FAULT_ONLY
     std::fprintf(stderr, "[D3D] renderer on (%s)\n", g_mirror ? "mirroring the NV2A emulation" : "drawing to the window");
+#endif
 }
 
 // Calls that end here, their library body skipped (stage B): what the body would add to the push buffer only feeds
@@ -1177,7 +1192,9 @@ void TakeInit() {
 
 #ifdef NGB_DIRECT3D
 namespace {
+#ifndef NGB_FAULT_ONLY
 uint64_t material_frame, material_mode, material_attempts, material_batches;
+#endif
 }
 extern "C" { uint32_t ngb_native_material_enabled = 1; }
 static bool NativeMaterialEnabled() {
@@ -1196,6 +1213,9 @@ static bool NativeMaterialEnabled() {
         }
         return true;
     }();
+#ifdef NGB_FAULT_ONLY
+    return encoding_matches;
+#else
     if (!encoding_matches) return false;
     static const int mode = [] {
         const char* value = std::getenv("NGB_NATIVE_MATERIAL");
@@ -1203,17 +1223,24 @@ static bool NativeMaterialEnabled() {
     }();
     unsigned phase = (native_frames / 8) & 3;
     return mode == 2 ? (phase == 1 || phase == 2) : mode;
+#endif
 }
 
 #include "native_mesh.inc"
 extern "C" int ngb_d3d_material_fixed(uint32_t address) {
+#ifdef NGB_FAULT_ONLY
+    if (!NativeMaterialEnabled()) return 0;
+#else
     material_frame = native_frames + 1;
     material_mode = NativeMaterialEnabled();
     ++material_attempts;
     if (!material_mode) return 0;
+#endif
     NativeFlush(); NativeDiagScope diag(ND_STATE);
     material::Fixed(address);
+#ifndef NGB_FAULT_ONLY
     ++material_batches;
+#endif
     return 1;
 }
 extern "C" int ngb_d3d_material_texture(unsigned stage, uint32_t address) {
@@ -1222,6 +1249,7 @@ extern "C" int ngb_d3d_material_texture(unsigned stage, uint32_t address) {
     material::Texture(stage, address);
     return 1;
 }
+#ifndef NGB_FAULT_ONLY
 // Used by the isolated host comparison; no per-draw clock or extra SD logging.
 extern "C" void ngb_d3d_material_stats(uint64_t out[4]) {
     out[0] = native_frames; out[1] = ngb_native_material_enabled;
@@ -1232,20 +1260,25 @@ extern "C" void ngb_d3d_material_stats(uint64_t out[4]) {
     // helper calls take only an assembly branch, without entering C++ first.
     ngb_native_material_enabled = NativeMaterialEnabled();
 }
+#endif
 extern "C" int ngb_direct_index_capture_ready(uint32_t stack) {
     return stack && captured_index_stack == stack && g_take[D3DF_CDevice_SetStateVB];
 }
 extern "C" int ngb_direct_compact_indices(uint32_t stack, uint32_t count) {
     if (!captured_index_stack || captured_index_stack != stack) return 0;
     captured_index_stack = 0;
+#ifndef NGB_FAULT_ONLY
     ++compact_draws;
     compact_indices += count;
+#endif
     return 1;
 }
+#ifndef NGB_FAULT_ONLY
 extern "C" void ngb_direct_index_stats(uint64_t* draws, uint64_t* indices) {
     *draws = compact_draws;
     *indices = compact_indices;
 }
+#endif
 #endif
 
 extern "C" int d3d_hle_call(int fn, uint32_t regs[8]) {
@@ -1325,14 +1358,18 @@ extern "C" uint32_t* ngb_d3d_active_lights(unsigned count, const uint8_t* frame)
 extern "C" void ngb_d3d_update_active_light(uint32_t* words, uint8_t* frame) {
     {
         NativeDiagScope diag(ND_STATE);
+#ifndef NGB_FAULT_ONLY
         ++native_calls[D3DF_D3DDevice_SetLight];
+#endif
         WriteLight<true>(words, frame + 20);
     }
     const uint32_t enable[] = {0x00317d81u, 1};
     std::memcpy(frame + 4, enable, sizeof enable);
     // A nonzero type and an assigned slot leave only this guest dirty bit.
     NativeDiagScope diag(ND_OTHER);
+#ifndef NGB_FAULT_ONLY
     ++native_calls[D3DF_D3DDevice_LightEnable];
+#endif
     words[0x68 / 4] |= 4;
 }
 
@@ -1341,7 +1378,9 @@ extern "C" int ngb_d3d_set_light_ready(uint32_t stack) {
     uint32_t index = R32(stack + 4);
     if (index >= R32(kNativeDevice + 0x7a8)) return 0;
     NativeDiagScope diag(ND_STATE);
+#ifndef NGB_FAULT_ONLY
     ++native_calls[D3DF_D3DDevice_SetLight];
+#endif
     NativeSetLightAt(native_lights + index * 0x90, R32(stack + 8));
     return 1;
 }
@@ -1349,7 +1388,9 @@ extern "C" int ngb_d3d_set_light_ready(uint32_t stack) {
 extern "C" int ngb_d3d_light_enable_ready(uint32_t index, uint32_t stack) {
     if (!NativeLightTableReady() || index >= R32(kNativeDevice + 0x7a8)) return 0;
     NativeDiagScope diag(ND_OTHER);
+#ifndef NGB_FAULT_ONLY
     ++native_calls[D3DF_D3DDevice_LightEnable];
+#endif
     NativeLightEnableAt(index, native_lights + index * 0x90, R32(stack + 4) != 0);
     return 1;
 }
@@ -1363,7 +1404,9 @@ extern "C" int ngb_d3d_lights_already_disabled(unsigned first) {
     for (unsigned i = 0; i < count; ++i, words += 0x90 / 4) {
         if (!words[0] || !(words[0x68 / 4] & 4) || words[0x8c / 4] < 8) return 0;
     }
+#ifndef NGB_FAULT_ONLY
     native_calls[D3DF_D3DDevice_LightEnable] += count;
+#endif
     return 1;
 }
 
@@ -1414,7 +1457,9 @@ extern "C" void ngb_direct_close(void)
 {
     ngb_scene_flush_quads();
     captured_index_stack = 0;
+#ifndef NGB_FAULT_ONLY
     compact_indices = compact_draws = 0;
+#endif
     ngb_direct_index_close();
     prologue_backend.reset();
     title_device.reset();
@@ -1434,9 +1479,15 @@ extern "C" void ngb_direct_close(void)
     native_vblank_due = 0;
     native_flushing = native_polling = false;
     native_callbacks.clear(); native_inline.clear(); native_vertices.clear();
+#ifdef NGB_FAULT_ONLY
+    native_present_blank = 0;
+#else
     native_resource_events.clear(); native_current_fn = native_present_blank = 0;
+#endif
     native_pacer = {};
+#ifndef NGB_FAULT_ONLY
     native_helper_calls.clear();
     std::memset(native_calls, 0, sizeof native_calls);
+#endif
 }
 #endif

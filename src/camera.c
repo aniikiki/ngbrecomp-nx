@@ -53,6 +53,7 @@ int ngb_bow_aiming(void)
 void ngb_camera_frame(void)
 {
     s_frame++;
+#ifndef NGB_FAULT_ONLY
     static int log = -1, last = -1;
     if (log < 0)
         log = getenv("NGB_CAMERA_LOG") != NULL;
@@ -63,6 +64,7 @@ void ngb_camera_frame(void)
                     (now & 0xFF) ? "third-person camera" : "first-person look", (now >> 8) ? "yes" : "no");
         last = now;
     }
+#endif
 }
 
 /**

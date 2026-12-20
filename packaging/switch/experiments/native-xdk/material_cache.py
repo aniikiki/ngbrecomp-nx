@@ -25,6 +25,11 @@ def compatibility():
     header = 'src/d3d/gpu/shaders.h'
     bounds = 'src/d3d/vk/combat_effects.h'
     compatible = {
+        # The Switch player omits profiling. Shader generation and cache keys are unchanged.
+        ('6ceeafbdb9406ab1f33310132f0675ff9368e4e1b0387171f657da9e77d6ef06',
+         '907644c062967e56612d16c2b18de9d1221b2742637d6d25ea3bd65d80958d47',
+         '81d8589dfde2ac75f4778323bfcc9d3daeb275f787f993eef87b8503a625a52f',
+         '3289cfe9301e18bcb90f06a8bbd90919ee7ef18c0a4836bbf8346b48d02d14cc'),
         # Packed tiles, small texture sets and level-zero sampling use distinct particle keys.
         ('4dba40514eeb9ab53a58728144197549ca9538328a992e914c14f7a1e2fa14c5',
          '1cf78e0b3ddb558a9945a300e2b73cc3fd85e41b302391502e6655730c3a8507',
@@ -134,6 +139,10 @@ def compatibility():
         epoch_sources[header] = 'c0dcde43ba650b496c786c8fc62e7827ed7cbc70d3241e9c80a3a12385c5f771'
     if epoch_sources[backend] == 'd125a6cd45cfc84f64b900bc0c7a8258922722e9c2812e912efac780085772c2':
         epoch_sources[backend] = 'd6d10274541fe37750d0610f9c0fe6dff39b4a32ffcf2ae34af64afedf3280db'
+    # The 1.01 guard covers only the two glow debug prints and their counter.
+    glow = 'src/d3d/vk/glow_filter.h'
+    if sources[glow] == '9fbe6df2fa808ecc86eff8e3f89110c6c994c62b1e4c399b0b7bb73a742b0683':
+        epoch_sources[glow] = '1a808fb008c91470296bc6a84fd2d2bfc4d69acf8252fe58cf712e050b3b9ad6'
     # 0.57.82 prepares the same FVF attributes at model load. Attribute
     # formats, decode bits, shader generation and serialized pipe keys match.
     vertex, vertex_header = 'src/d3d/gpu/vertex.cpp', 'src/d3d/gpu/vertex.h'

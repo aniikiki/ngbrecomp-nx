@@ -58,7 +58,7 @@ static inline bool product(void) {
             }
         }
     }
-    ngb_reg_current_va = ngb_reg_recent[ngb_reg_entries++ & 31] = 0x0037a5c5;
+    NGB_RECORD_ENTRY(0x0037a5c5);
     ngb_guest_polls = ticket + 21;
     const uint32_t spills[3] = {rx_di, rx_si, rx_b};
     memcpy(frame, spills, sizeof spills);

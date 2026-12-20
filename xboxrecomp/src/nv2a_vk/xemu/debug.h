@@ -148,7 +148,11 @@ void nv2a_profile_flip_stall(void);
 
 static inline void nv2a_profile_inc_counter(enum NV2A_PROF_COUNTERS_ENUM cnt)
 {
+#ifdef NGB_FAULT_ONLY
+    (void)cnt;
+#else
     g_nv2a_stats.frame_working.counters[cnt] += 1;
+#endif
 }
 
 #ifdef CONFIG_RENDERDOC

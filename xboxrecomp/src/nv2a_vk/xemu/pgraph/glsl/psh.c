@@ -140,6 +140,7 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
             pgraph_reg_r(pg, NV_PGRAPH_COMBINEALPHAO0 + i * 4);
     }
 
+#ifndef NGB_FAULT_ONLY
     if (getenv("NV2A_PSC_LOG")) {   /* #29: each combiner setup's constants, once, to compare with the D3D renderer's */
         static uint32_t seen[64];
         static int n;
@@ -193,6 +194,7 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
                     GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_TEXFMT0 + 12), NV_PGRAPH_TEXFMT0_COLOR));
         }
     }
+#endif
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
             state->compare_mode[i][j] =
@@ -286,8 +288,10 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
         state->snorm_tex[i] =
             color_format == NV097_SET_TEXTURE_FORMAT_COLOR_SZ_R6G5B5 ||
             pgraph_texture_is_signed_bump(pg, i);
+#ifndef NGB_FAULT_ONLY
         if (getenv("NV2A_BUMP_LOG") && state->snorm_tex[i])
             fprintf(stderr, "[BUMP] stage %d: R6G5B5 (signed) texture\n", i);
+#endif
         state->shadow_map[i] = f.depth;
 
         uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i * 4);

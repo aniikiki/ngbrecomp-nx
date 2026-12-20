@@ -51,10 +51,12 @@ static inline bool reject_rule(void) {
     const uint32_t spills[] = {rx_a, rx_d, g_seh_ebp, record, 0x3b44e, type, value,
                                rx_di, rx_si, g_seh_ebp, rx_b};
     memcpy(saved, spills, sizeof spills);
+#ifndef NGB_FAULT_ONLY
     uint64_t n = ngb_reg_entries;
     ngb_reg_recent[n & 31] = 0x3b420;
     ngb_reg_recent[(n + 1) & 31] = ngb_reg_current_va = 0x3ae90;
     ngb_reg_entries = n + 2;
+#endif
     ngb_guest_polls += 2;
     rx_a = 0;
     rx_c = c;
@@ -106,7 +108,7 @@ static inline __attribute__((always_inline)) bool reject_run(bool group_ten) {
         left -= 3;
         address += 32;
     }
-    if (!count || ngb_reg_entries > UINT64_MAX - count * 2) return false;
+    if (!count || NGB_ENTRY_OVERFLOW(count * 2)) return false;
 
     // Return address and argument stay identical. Each callee rewrites
     // the same eleven spill slots and two entries in the 32-slot history.
@@ -114,6 +116,7 @@ static inline __attribute__((always_inline)) bool reject_run(bool group_ten) {
     const uint32_t spills[] = {rx_a, tail, g_seh_ebp, record, 0x3b44e, type, value,
                                actor, tail, g_seh_ebp, rx_b};
     memcpy(saved, spills, sizeof spills);
+#ifndef NGB_FAULT_ONLY
     uint64_t n = ngb_reg_entries + 2 * count;
     for (unsigned i = 0; i < count && i < 16; ++i) {
         ngb_reg_recent[(n - 2 - 2 * i) & 31] = 0x3b420;
@@ -121,6 +124,7 @@ static inline __attribute__((always_inline)) bool reject_run(bool group_ten) {
     }
     ngb_reg_entries = n;
     ngb_reg_current_va = 0x3ae90;
+#endif
     ngb_guest_polls += 3 * count - 1;
     rx_si = tail;
     rx_a = 0;
@@ -201,7 +205,7 @@ static inline bool outside_box(void) {
     }
     memcpy(stack - 4, &g_ebp, 4);
     g_seh_ebp = g_ebp = rx_sp - 4;
-    ngb_reg_current_va = ngb_reg_recent[ngb_reg_entries++ & 31] = 0x2e4470;
+    NGB_RECORD_ENTRY(0x2e4470);
     ++ngb_guest_polls;
     rx_d = address;
     rx_sp += 4;
@@ -215,7 +219,7 @@ void ngb_reg_sub_002E4470(void) {
 // Fast exits from common actor operations. Schedule a whole operation only
 // if none of its guest polls can yield, before touching any observable state.
 static inline void actor_done(uint32_t va, unsigned tickets) {
-    ngb_reg_current_va = ngb_reg_recent[ngb_reg_entries++ & 31] = va;
+    NGB_RECORD_ENTRY(va);
     ngb_guest_polls += tickets;
     rx_sp += 4;
 }

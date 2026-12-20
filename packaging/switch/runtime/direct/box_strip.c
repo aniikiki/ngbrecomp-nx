@@ -7,7 +7,7 @@ extern void ngb_reg_sub_002E4470(void);
 // last stack image, all checkpoint history and the guest SIMD exit state.
 static inline bool consecutive_misses(void) {
     if (!can_advance(3) || rx_sp > NGB_VM_END - 20 || rx_sp < NGB_VM_BEGIN + 64 ||
-        rx_a < 0x8000 || rx_a > NGB_VM_BEGIN - 12 || ngb_reg_entries > UINT64_MAX - 32)
+        rx_a < 0x8000 || rx_a > NGB_VM_BEGIN - 12 || NGB_ENTRY_OVERFLOW(32))
         return false;
     uint32_t local = ((rx_sp - 4u) & ~15u) - 32;
     uint8_t *tmp = ordinary(local, rx_sp + 20u - local);
@@ -82,11 +82,13 @@ static inline bool consecutive_misses(void) {
     g_xmm5 = XMM_SCALAR(v[0]);
     g_xmm6 = XMM_SCALAR(size[1]);
     if (zero) g_xmm7 = XMM_ZERO();
+#ifndef NGB_FAULT_ONLY
     const uint64_t start = ngb_reg_entries;
     for (unsigned j = 0; j < count; ++j)
         ngb_reg_recent[(start + j) & 31] = 0x2e4470;
     ngb_reg_current_va = 0x2e4470;
     ngb_reg_entries += count;
+#endif
     ngb_guest_polls += used;
     rx_b += count - 1;
     rx_d = rx_si = final;

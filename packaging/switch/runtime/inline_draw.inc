@@ -565,6 +565,7 @@ static void draw_movie_strip(void)
             }
         }
     }
+#ifndef NGB_FAULT_ONLY
     /* Log a few content changes so a device log distinguishes a moving
      * movie from repeated draws of its first texture. */
     if (state.movie_changes < 120) {
@@ -587,6 +588,7 @@ static void draw_movie_strip(void)
     char message[80];
     snprintf(message,sizeof(message),"PGRAPH decoded movie frame drawn physical=%08x",m[0x210/4]);
     ngb_kernel_log(message);
+#endif
 #endif
 }
 

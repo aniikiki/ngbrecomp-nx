@@ -427,9 +427,11 @@ static void render_list_walk(int *owns_state)
         int line = target == 0x00318410u;
         if ((model || line) && !g_df && RECOMP_ICALL_IS_CODE(target) &&
             (model || line_can_prepare(ecx))) {
+#ifndef NGB_FAULT_ONLY
             g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE - 1)] = target;
             ++g_icall_trace_idx;
             ++g_icall_count;
+#endif
             RECOMP_ICALL_OBSERVE_SITE(0x00308D6Cu, target);
             RECOMP_ICALL_OBSERVE(target, RECOMP_ICALL_SEEN_RESOLVED);
             if (!*owns_state) {

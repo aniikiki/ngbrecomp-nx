@@ -78,7 +78,7 @@ def prepare(directory, generated, direct, intercepted):
         (directory / f'recomp_{part:04}.c').write_text(prefix + '\n'.join(groups[part]) + '\n')
 
 
-def compile_guest(root, directory, direct, intercepted, *, instrument=False):
+def compile_guest(root, directory, direct, intercepted, *, instrument=False, player=False):
     base = root / 'build/switch-runtime'
     abi = root / 'packaging/switch/arm-registers'
     directory.mkdir(exist_ok=True)
@@ -109,6 +109,8 @@ def compile_guest(root, directory, direct, intercepted, *, instrument=False):
              '-falign-functions=32:16', '-falign-loops=16:8', '-falign-jumps=4', '-falign-labels=4',
              '-fno-schedule-insns', '-frename-registers', '-ffp-contract=off', '-fno-fast-math',
              '-fno-optimize-sibling-calls', '-I' + str(base / 'gen')]
+    if player:
+        flags += ['-DNGB_FAULT_ONLY', '-include', str(direct / 'player_calls.h')]
     script = once(script, ' sp.run(c,cwd=w,check=True)',
                   f' c[-1:-1]={flags!r}\n c[-1]=str(o/n)\n sp.run(c,cwd=w,check=True)')
     script = once(script, 't in pure', "t in ('ngb_preserve_scalar','ngb_preserve_poll','ngb_model_midpoint','ngb_model_blend') or t in pure")
@@ -151,7 +153,7 @@ def build_inputs(root):
     entry = Path(__file__).resolve().parent
     page = root / 'build/switch-runtime/core-perf/opening-full-page'
     generated = root / 'build/switch-runtime/gen'
-    sources = ([direct / n for n in ('game_spans.h', 'game_preserve.S', 'game_exits.h', 'model_lookup.S')] +
+    sources = ([direct / n for n in ('player_calls.h', 'game_spans.h', 'game_preserve.S', 'game_exits.h', 'model_lookup.S')] +
                [entry / n for n in ('enrolled.py', 'guarded_guest.py', 'guarded_blocks.py', 'mark_pages.py')] +
                [abi / 'compile.py', abi / 'gates.py'] +
                [direct.parent / n for n in ('switch_guest_regs.h', 'runtime.h', 'player_diagnostics.h',

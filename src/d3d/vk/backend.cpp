@@ -1,3 +1,4 @@
+#include "diagnostic_env.h"
 #include "vk/depth_bias.h"
 #ifndef NGB_DIAG
 #define NGB_DIAG 1
@@ -267,6 +268,7 @@ extern "C" [[noreturn]] void ngb_renderer_fatal(const char* detail);  // src/ing
 extern "C" int ngb_2d_screen_flags(void);   // src/pc_menu.c: ngb_2d_screen_frame's parts, for gpu::Peek
 extern "C" int ngb_2d_screen_frame(int threed);   // src/pc_menu.c: a 2D screen (a menu, the title, a chapter
                                                 // card), knowing the 3D this frame has drawn so far
+#ifndef NGB_FAULT_ONLY
 // This frame's draws into display-sized targets, all and 3D (src/pc_menu.c: a frame of next to no 3D is a
 // 2D screen, which the game draws in its widescreen mode)
 extern "C" {
@@ -280,6 +282,7 @@ int g_step_frame = -1;
 // ~/ngb-trace-<n>/, for a glitch that has to be caught in play
 extern "C" { volatile int ngb_trace_request; }   // NGB_D3D_STEP's frame; also the next one after dump_dir/step.now appears
 
+#endif
 #include "glow_options.h"
 
 // an image of ours: a render target or a texture
@@ -329,7 +332,9 @@ struct Tex {
     uint64_t sig = 0;          // the guest bytes (and palette) it was made from
     uint32_t used = 0;         // frame last used
     TexInfo info;
+#ifndef NGB_FAULT_ONLY
     std::vector<uint8_t> check;   // NGB_D3D_BUMPCHECK: a bump map's top level as uploaded, to read back against
+#endif
 };
 
 // PipeKey::has_ds: 1 a depth target; kDsDynamicBias the depth bias set at the draw (the map pieces' pull, below):
@@ -539,7 +544,9 @@ private:
     struct ContinuousRecord { uint32_t data=0,frame=~0u; };
     ContinuousRecord continuous_record_[3];
     Image continuous_glow_[3];
+#ifndef NGB_FAULT_ONLY
     uint32_t continuous_hits_[3]{};
+#endif
     void InvalidateContinuousGlow(uint32_t data);
     int GlowStage(const State& s,const Assembled& a,uint32_t count);
     int ContinuousGlowStage(const State& s,const Assembled& a,uint32_t count);
@@ -629,7 +636,9 @@ private:
     void HudPlace(float x0, float x1, float y0, float y1, float w, float h, float& ax, float& ay);
     void HudGroup(float w, float h);
     int gauges_now_ = 0;
+#ifndef NGB_FAULT_ONLY
     uint32_t offscreen3d_ = 0;   // this frame's 3D draws into smaller targets (shadows, reflections, effects)
+#endif
     uint32_t threed_ = 0, threed_prev_ = 0;   // 3D draws into the back buffer, this frame and the one before:
                                               // a screen with them is play (an underwater overlay is no menu)
     VolkDeviceTable d_{};
@@ -642,6 +651,10 @@ private:
     static constexpr uint32_t kVisQueries = 512;
     struct VisQuery { uint32_t test; float div; };
     VkQueryPool vis_pool_[2] = {};
+#ifdef NGB_FAULT_ONLY
+    void TsEnd() {}
+    void TsRead(int) {}
+#else
     // NGB_D3D_STATS: each command buffer's GPU time (timestamps at its start and end) and the render thread's waits
     // for the GPU in Submit, per frame in the stats line
     VkQueryPool ts_pool_[2] = {};
@@ -704,6 +717,7 @@ private:
         }
         ts_count_[slot] = 0;
     }
+#endif
     std::vector<VisQuery> vis_q_[2];
     std::vector<std::pair<uint32_t, uint32_t>> vis_end_[2];   // test, report slot
     std::unordered_map<uint32_t, double> vis_sum_;
@@ -796,18 +810,24 @@ private:
     // images no longer used, destroyed once no frame in flight can use them
     struct Retired { Image img; VkImageView view; uint32_t frame; };
     std::vector<Retired> graveyard_;
-    const bool bumpcheck_ = std::getenv("NGB_D3D_BUMPCHECK") != nullptr;
+#ifndef NGB_FAULT_ONLY
+    const bool bumpcheck_ = ngb_diagnostic_env("NGB_D3D_BUMPCHECK") != nullptr;
+#endif
     VkSampler bump_samplers_[2] = {}; // indexed by VkSamplerMipmapMode
     uint64_t bump_key_ = 0;           // textures_ key of the bump map last bound (NGB_D3D_BUMPCHECK)
+#ifndef NGB_FAULT_ONLY
     void BumpCheck(Tex& tx, const char* when);
+#endif
     std::set<uint32_t> told_size_;    // textures logged as reading a target of another size (#16), or their own (| 1)
     void Retire(Image& img, VkImageView extra = VK_NULL_HANDLE);
     size_t EvictTextures(uint32_t idle_frames);   // textures unused that many frames: retired (#81)
     void QuadSnap(const State& s, const Assembled& a, uint32_t count, bool quad, uint32_t samples, DrawConstants& c);
     bool recording_ = false;
+#ifndef NGB_FAULT_ONLY
     uint32_t id_count_ = 0, id_file_frame_ = ~0u;   // NGB_D3D_IDVIEW=2
     FILE* id_file_ = nullptr;
     uint32_t section_pulled_ = 0;   // the drawbridge towers' draws pulled this frame (NGB_D3D_SECTION_LOG)
+#endif
     void Begin();
     void Submit();
     uint32_t frame_ = 0;
@@ -893,7 +913,11 @@ private:
     FILE* recipes_ = nullptr;         // cache_dir_/recipes.bin: modules' inputs, pipeline keys (appended)
     FILE* spirv_ = nullptr;           // cache_dir_/spirv.bin: SPIR-V by the hash of its HLSL (appended)
     FILE* seed_out_ = nullptr;        // NGB_D3D_SEED_RECORD: the same records, for a shipped seed
+#ifdef NGB_FAULT_ONLY
+    static constexpr FILE* material_log_ = nullptr;
+#else
     FILE* material_log_ = nullptr;
+#endif
     CacheWriter cache_writer_;
     std::vector<uint8_t> learned_recipes_;
     std::atomic<uint64_t> source_compiles_{0};
@@ -919,7 +943,12 @@ private:
     bool async_ = true;      // the setting
     bool async_now_ = false; // for the draw being made (the backend's own passes make theirs at once)
     uint64_t compile_budget_us_ = 4000;
+#ifdef NGB_FAULT_ONLY
+    // Switch compiles missing materials synchronously and never defers a draw.
+    static constexpr bool Defer() { return false; }
+#else
     bool Defer() const { return async_now_ && compile_us_ >= compile_budget_us_; }   // this one to the thread
+#endif
     void Compiler();
     std::atomic<uint32_t> async_made_{0}, skipped_{0};
     std::thread prewarm_;
@@ -946,18 +975,24 @@ private:
     uint64_t compile_us_ = 0;      // this frame's shader and pipeline making
     uint32_t compiles_ = 0, pipes_made_ = 0;
 
-    // NGB_D3D_STATS: per frame, what the draws came to
+    // drawn also orders HUD boxes relative to the last 3D draw.
     struct Stats { uint32_t draws, noasm, notarget, nopipe, drawn, clears, copies, passes; } st_{};
+#ifndef NGB_FAULT_ONLY
     std::unordered_map<uint32_t, uint32_t> rt_draws_;
     bool stats_ = false;
+#endif
 
     // dumps
     std::string dump_dir_;
+#ifdef NGB_FAULT_ONLY
+    static constexpr FILE* trace_ = nullptr;
+#else
     FILE* trace_ = nullptr;   // F7's recording: draws.txt
     std::string trace_dir_;
     int trace_left_ = 0;
     uint32_t trace_pic_until_ = 0;   // NGB_TRACE_NOPIC=copy: pictures only around a copy into a 512x512 target
     Image trace_img_;         // the front buffer, small, for its picture
+#endif
     void TraceFrame(Target& t);
     uint32_t dump_from_ = 0, dump_count_ = 0, presents_ = 0;
 #ifdef NGB_DIRECT3D
@@ -1467,7 +1502,9 @@ bool VulkanBackend::Init(uint32_t, uint32_t) {
     }
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     if (std::getenv("NGB_D3D_NO_PUSH")) push_ = false;
+#ifndef NGB_FAULT_ONLY
     if (!push_) std::fprintf(stderr, "[D3D] no push descriptors: a descriptor set per draw\n");
+#endif
     lci.flags = push_ ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
     lci.bindingCount = 10;
     lci.pBindings = b;
@@ -1484,17 +1521,20 @@ bool VulkanBackend::Init(uint32_t, uint32_t) {
         !CreateImage(null3d_, kColorFormat, 1, 1, 1, 1, false, false, u))
         return false;
 
+#ifndef NGB_FAULT_ONLY
     stats_ = std::getenv("NGB_D3D_STATS") != nullptr;
-    if (const char* e = std::getenv("NGB_D3D_DUMP")) {
+    if (const char* e = ngb_diagnostic_env("NGB_D3D_DUMP")) {
         dump_dir_ = e;
-        dump_from_ = std::getenv("NGB_D3D_DUMP_FROM") ? uint32_t(std::atoi(std::getenv("NGB_D3D_DUMP_FROM"))) : 0;
-        dump_count_ = std::getenv("NGB_D3D_DUMP_COUNT") ? uint32_t(std::atoi(std::getenv("NGB_D3D_DUMP_COUNT"))) : 1u << 30;
+        dump_from_ = ngb_diagnostic_env("NGB_D3D_DUMP_FROM") ? uint32_t(std::atoi(ngb_diagnostic_env("NGB_D3D_DUMP_FROM"))) : 0;
+        dump_count_ = ngb_diagnostic_env("NGB_D3D_DUMP_COUNT") ? uint32_t(std::atoi(ngb_diagnostic_env("NGB_D3D_DUMP_COUNT"))) : 1u << 30;
     }
+#endif
     VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qci.queryType = VK_QUERY_TYPE_OCCLUSION;
     qci.queryCount = kVisQueries;
     for (auto& p : vis_pool_)
         if (d_.vkCreateQueryPool(dev_, &qci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+#ifndef NGB_FAULT_ONLY
 #ifdef NGB_DIRECT3D
     const bool collect_timestamps = NGB_DIAG
 #ifdef NGB_COMBAT_PERF
@@ -1524,6 +1564,7 @@ bool VulkanBackend::Init(uint32_t, uint32_t) {
 #ifdef NGB_DIRECT3D
     ngb_kernel_log(ts_pool_[0] && ts_pool_[1] ? "3D scene Vulkan GPU timestamps enabled" :
                    "3D scene Vulkan GPU timestamps partially available or unsupported");
+#endif
 #endif
     Begin();
     Barrier(null2d_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1606,8 +1647,12 @@ VulkanBackend::~VulkanBackend() {
     if (dev_) {   // (the shared device outlives this backend: its query pools go with it)
         for (int i = 0; i < 2; i++) {
             if (vis_pool_[i]) d_.vkDestroyQueryPool(dev_, vis_pool_[i], nullptr);
+#ifdef NGB_FAULT_ONLY
+            vis_pool_[i] = VK_NULL_HANDLE;
+#else
             if (ts_pool_[i]) d_.vkDestroyQueryPool(dev_, ts_pool_[i], nullptr);
             vis_pool_[i] = ts_pool_[i] = VK_NULL_HANDLE;
+#endif
         }
     }
     if (dev_) {
@@ -1787,10 +1832,12 @@ void VulkanBackend::Begin() {
 #endif
     recording_ = true;
     if (!chunk_ && vis_pool_[slot_]) d_.vkCmdResetQueryPool(cmd_, vis_pool_[slot_], 0, kVisQueries);
+#ifndef NGB_FAULT_ONLY
     if (ts_pool_[slot_]) {
         d_.vkCmdResetQueryPool(cmd_, ts_pool_[slot_], chunk_ * 2, 2);
         d_.vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool_[slot_], chunk_ * 2);
     }
+#endif
 }
 
 #ifdef NGB_DIRECT3D
@@ -1833,7 +1880,9 @@ void VulkanBackend::Submit() {
     EndRendering();
     TsEnd();
     d_.vkEndCommandBuffer(cmd_);
+#ifndef NGB_FAULT_ONLY
     auto sync_t0 = stats_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+#endif
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
@@ -1847,11 +1896,13 @@ void VulkanBackend::Submit() {
     }
     submitted_[slot_] = false;
     VisResults(slot_);
+#ifndef NGB_FAULT_ONLY
     if (stats_) {
         syncs_++;
         sync_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - sync_t0).count());
     }
+#endif
     ResetCommands();
     ResetSets(slot_);
     if (!submitted_[slot_ ^ 1]) ResetSets(slot_ ^ 1);
@@ -1909,7 +1960,7 @@ void VulkanBackend::EndFrame() {
     }
     if (frame_ % 60 == 0) {   // once a second: textures unused for 30 s go (EvictTextures)
         size_t gone = EvictTextures(1800);
-        static const bool stats = std::getenv("NGB_D3D_TEXSTATS") != nullptr;
+        static const bool stats = ngb_diagnostic_env("NGB_D3D_TEXSTATS") != nullptr;
         if (stats) {
             uint64_t bytes = 0;
             for (const auto& t : textures_)
@@ -2168,10 +2219,14 @@ VkDeviceSize VulkanBackend::UploadGeometry(const void* data, uint32_t bytes, uin
 
 VkDeviceSize VulkanBackend::UploadReused(Reuse& r, const void* data, VkDeviceSize bytes, VkDeviceSize align) {
     if (r.epoch == ring_epoch_ && r.bytes.size() == bytes && !std::memcmp(r.bytes.data(), data, size_t(bytes))) {
+#ifndef NGB_FAULT_ONLY
         reuse_hits_++;
+#endif
         return r.at;
     }
+#ifndef NGB_FAULT_ONLY
     reuse_misses_++;
+#endif
     r.at = Upload(data, bytes, align);
     r.epoch = ring_epoch_;   // (after: the upload may have started the ring over)
     r.bytes.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + bytes);
@@ -2424,7 +2479,9 @@ void VulkanBackend::FillMs(Target& t) {
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     d_.vkCmdBeginRendering(cmd_, &ri);
+#ifndef NGB_FAULT_ONLY
     st_.passes++;
+#endif
     VkViewport vpt{0, 0, float(t.ms.w), float(t.ms.h), 0, 1};
     VkRect2D sc{{0, 0}, {t.ms.w, t.ms.h}};
     SetViewport(vpt);
@@ -2474,7 +2531,7 @@ void VulkanBackend::VisResults(int slot) {
         std::memcpy(p + 8, &count, 4);
         std::memcpy(p + 12, &done, 4);
         __atomic_store_n(reinterpret_cast<uint64_t*>(p), stamp, __ATOMIC_RELEASE);
-        static const bool log = std::getenv("NGB_VIS_LOG") != nullptr;
+        static const bool log = ngb_diagnostic_env("NGB_VIS_LOG") != nullptr;
         if (log) std::fprintf(stderr, "[VIS] test %u: %u pixels -> %08X\n", e.first, count, e.second);
     }
     vis_end_[slot].clear();
@@ -2510,7 +2567,7 @@ void VulkanBackend::SetGamma(const uint8_t* ramp) {
             if (gamma_[c * 256 + i] != i) { identity = false; break; }
     gamma_on_ = !identity;
     gamma_dirty_ = true;
-    if (std::getenv("NGB_D3D_GAMMALOG"))
+    if (ngb_diagnostic_env("NGB_D3D_GAMMALOG"))
         std::fprintf(stderr, "[D3D] gamma ramp %s: r %u %u %u g %u %u %u b %u %u %u\n", identity ? "identity" : "set",
                      gamma_[0], gamma_[128], gamma_[255], gamma_[256], gamma_[384], gamma_[511], gamma_[512],
                      gamma_[640], gamma_[767]);
@@ -2611,7 +2668,9 @@ void VulkanBackend::GammaCopy(Image& src, Image& dst, float bars, float bars_y) 
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     d_.vkCmdBeginRendering(cmd_, &ri);
+#ifndef NGB_FAULT_ONLY
     st_.passes++;
+#endif
     VkViewport vpt{0, 0, float(dst.w), float(dst.h), 0, 1};
     VkRect2D sc{{0, 0}, {dst.w, dst.h}};
     SetViewport(vpt);
@@ -2709,7 +2768,9 @@ void VulkanBackend::EdgeSample(Image& src, float bars, float bars_y) {
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     d_.vkCmdBeginRendering(cmd_, &ri);
+#ifndef NGB_FAULT_ONLY
     st_.passes++;
+#endif
     VkViewport vpt{0, 0, 16, 4, 0, 1};
     VkRect2D sc{{0, 0}, {16, 4}};
     SetViewport(vpt);
@@ -2840,7 +2901,9 @@ void VulkanBackend::BeginRendering(Target* rt, Target* ds, bool overwrite_color,
     ri.pDepthAttachment = ds ? &da : nullptr;
     ri.pStencilAttachment = ds ? &sa : nullptr;
     d_.vkCmdBeginRendering(cmd_, &ri);
+#ifndef NGB_FAULT_ONLY
     st_.passes++;
+#endif
     rendering_ = true;
 }
 
@@ -3034,7 +3097,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, TexInfo& info,
         } else {
             uint64_t stamp = 0;
             bool stamped = nv2a_dirty_stamp(guest, bytes, &stamp) != 0;
-            static const int check = [] { const char* e = std::getenv("NGB_D3D_STAMP_CHECK"); return e ? std::atoi(e) : 0; }();
+            static const int check = [] { const char* e = ngb_diagnostic_env("NGB_D3D_STAMP_CHECK"); return e ? std::atoi(e) : 0; }();
             static const bool off = [] { const char* e = std::getenv("NGB_D3D_TEX_STAMP"); return e && *e == '0'; }();
             if (off || !(stamped && m.stamped && m.stamp == stamp && m.frame)) {
                 m.sig = TextureSignature(guest, bytes, uint64_t(d.format) << 32 | d.width << 16 | d.height);
@@ -3150,7 +3213,7 @@ VkImageView VulkanBackend::MakeStatic(Tex& tx,const TextureDesc& d,const uint8_t
     uint32_t levels = d.levels;
     std::vector<uint8_t> top;
     tx.gen = 0;
-    static const bool miplog = std::getenv("NGB_D3D_MIPLOG") != nullptr;
+    static const bool miplog = ngb_diagnostic_env("NGB_D3D_MIPLOG") != nullptr;
     if (miplog) {   // debugging: which textures have one level, and their format
         static int n;
         if (d.levels == 1 && !d.cube && n < 300) {
@@ -3212,7 +3275,7 @@ VkImageView VulkanBackend::MakeStatic(Tex& tx,const TextureDesc& d,const uint8_t
     tx.sig = sig;
     tx.used = frame_;
     // NGB_D3D_TEXDUMP=dir: the first textures' top level, as DDS (DXT) or PPM (BGRA), to check the data
-    static const char* texdump = std::getenv("NGB_D3D_TEXDUMP");
+    static const char* texdump = ngb_diagnostic_env("NGB_D3D_TEXDUMP");
     static int texdumped;
     if (texdump && texdumped < 40) {
         texdumped++;
@@ -3263,10 +3326,11 @@ VkImageView VulkanBackend::MakeStatic(Tex& tx,const TextureDesc& d,const uint8_t
                     }
                 }
 #endif
+#ifndef NGB_FAULT_ONLY
                 if (bump_src && l == 0 && f == 0 && bumpcheck_) tx.check = out;
-                if (bump_src && f == 0 && (l == 0 || std::getenv("NGB_D3D_BUMPLOG"))) {   // a bump map's first upload: its values, in the log (#16: they differ by machine)
+                if (bump_src && f == 0 && (l == 0 || ngb_diagnostic_env("NGB_D3D_BUMPLOG"))) {   // a bump map's first upload: its values, in the log (#16: they differ by machine)
                     static int n;
-                    if (n++ < (std::getenv("NGB_D3D_BUMPLOG") ? 24 : 8)) {
+                    if (n++ < (ngb_diagnostic_env("NGB_D3D_BUMPLOG") ? 24 : 8)) {
                         int umin = 127, umax = -128, vmin = 127, vmax = -128;
                         for (size_t i = 0; i < out.size(); i += 4) {
                             umin = std::min(umin, int(int8_t(out[i]))); umax = std::max(umax, int(int8_t(out[i])));
@@ -3277,6 +3341,7 @@ VkImageView VulkanBackend::MakeStatic(Tex& tx,const TextureDesc& d,const uint8_t
                                      guest[0], guest[1], guest[2], guest[3], guest[4], guest[5], guest[6], guest[7]);
                     }
                 }
+#endif
                 at = Upload(out.data(), out.size(), 16);
             }
             VkBufferImageCopy c{};
@@ -3320,7 +3385,9 @@ VkImageView VulkanBackend::MakeStatic(Tex& tx,const TextureDesc& d,const uint8_t
     if (bump_src) {
         info.flags |= kTexSigned;
         bump_key_ = key;
+#ifndef NGB_FAULT_ONLY
         if (bumpcheck_) BumpCheck(tx, "after its upload");
+#endif
     }
     return tx.img.view;
 }
@@ -3366,6 +3433,7 @@ void VulkanBackend::PumpTextures(bool title){
         prep_us_+=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
 }
 #endif
+#ifndef NGB_FAULT_ONLY
 void VulkanBackend::BumpCheck(Tex& tx, const char* when) {
     static int n;
     if (n >= 12 || tx.check.empty() || !tx.img.image) return;
@@ -3410,6 +3478,7 @@ void VulkanBackend::BumpCheck(Tex& tx, const char* when) {
     vmaDestroyBuffer(vma_, buf, mem);
 }
 
+#endif
 VkSampler VulkanBackend::Sampler(const State& s, int stage, const TexInfo& info) {
     const auto& t = s.tss[size_t(stage)];
     // D3DTEXF: 1 point, 2 linear, 3 anisotropic, 4 quincunx, 5 gaussian
@@ -3448,7 +3517,7 @@ VkSampler VulkanBackend::Sampler(const State& s, int stage, const TexInfo& info)
     }
     {
         ci.mipLodBias = std::clamp(LodBias(t[kTssMipLodBias]), -lod_bias_max_, lod_bias_max_);
-        static const bool biaslog = std::getenv("NGB_D3D_BIASLOG") != nullptr;   // debugging: the biases used, once each
+        static const bool biaslog = ngb_diagnostic_env("NGB_D3D_BIASLOG") != nullptr;   // debugging: the biases used, once each
         static std::set<uint32_t> told;
         if (biaslog && told.size() < 64 && told.insert(t[kTssMipLodBias]).second)
             std::fprintf(stderr, "[D3D] lod bias %08X (%g) -> %g\n", t[kTssMipLodBias], Bits(t[kTssMipLodBias]), ci.mipLodBias);
@@ -3485,7 +3554,7 @@ VkShaderModule VulkanBackend::QueueOrCompileModule(uint64_t key, std::string hls
     // prewarm thread got to it -- walls and effects flickering for a while after every launch (#21).
     if (Defer() && !SpirvKnown(hlsl, vertex)) {
         std::lock_guard<std::mutex> g(job_mu_);
-        if (!pending_mods_.count(key) && std::getenv("NGB_D3D_HITCHLOG")) {   // NGB_D3D_HITCHLOG: what is left to the compiler thread
+        if (!pending_mods_.count(key) && ngb_diagnostic_env("NGB_D3D_HITCHLOG")) {   // NGB_D3D_HITCHLOG: what is left to the compiler thread
             static int n;
             if (n++ < 40) std::fprintf(stderr, "[DEFER] module %016llX %s (%zu chars)\n", (unsigned long long)key, vertex ? "vs" : "ps", hlsl.size());
         }
@@ -3496,7 +3565,9 @@ VkShaderModule VulkanBackend::QueueOrCompileModule(uint64_t key, std::string hls
         }
         return VK_NULL_HANDLE;
     }
+#ifndef NGB_FAULT_ONLY
     auto t0 = std::chrono::steady_clock::now();
+#endif
     std::vector<uint32_t> spirv;
     VkShaderModule m = Compile(hlsl, vertex, spirv) ? MakeModule(spirv) : VK_NULL_HANDLE;
     if (m) CacheModule(key, hlsl, vertex);
@@ -3509,8 +3580,10 @@ VkShaderModule VulkanBackend::QueueOrCompileModule(uint64_t key, std::string hls
         }
         modules_[key] = m;
     }
+#ifndef NGB_FAULT_ONLY
     compile_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     compiles_++;
+#endif
     return m;
 }
 
@@ -3586,7 +3659,7 @@ VkPipeline VulkanBackend::Pipeline(const PipeKey& k) {
     // left out meanwhile.
     if (Defer() && !known) {
         std::lock_guard<std::mutex> g(job_mu_);
-        if (!pending_pipes_.count(k) && std::getenv("NGB_D3D_HITCHLOG")) {   // NGB_D3D_HITCHLOG: what is left to the compiler thread
+        if (!pending_pipes_.count(k) && ngb_diagnostic_env("NGB_D3D_HITCHLOG")) {   // NGB_D3D_HITCHLOG: what is left to the compiler thread
             static int n;
             if (n++ < 40) std::fprintf(stderr, "[DEFER] pipeline vs %016llX ps %016llX\n", (unsigned long long)k.vs, (unsigned long long)k.ps);
         }
@@ -3597,7 +3670,9 @@ VkPipeline VulkanBackend::Pipeline(const PipeKey& k) {
         }
         return VK_NULL_HANDLE;
     }
+#ifndef NGB_FAULT_ONLY
     auto t0 = std::chrono::steady_clock::now();
+#endif
     VkPipeline pipe = MakePipeline(k, vs, ps);
     {
         std::lock_guard<std::recursive_mutex> g(cache_mu_);
@@ -3612,8 +3687,10 @@ VkPipeline VulkanBackend::Pipeline(const PipeKey& k) {
         CacheRecord('K', 0, &k, sizeof(k));
         pipes_since_save_++;
     }
+#ifndef NGB_FAULT_ONLY
     compile_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     pipes_made_++;
+#endif
     return pipe;
 }
 
@@ -3855,7 +3932,7 @@ VkDeviceSize VulkanBackend::UploadBillboards(const State& s, uint32_t width, uin
 
 void VulkanBackend::DrawBillboards(State& s, std::span<const uint8_t> indices, const IndexBounds& bounds,
                                    std::span<const BillboardInstance> instances) {
-    static const bool debug_pixels = std::getenv("NGB_D3D_PSDEBUG") != nullptr;
+    static const bool debug_pixels = ngb_diagnostic_env("NGB_D3D_PSDEBUG") != nullptr;
     if (instances.size() < 2 || instances.size() > kBillboardsPerDraw ||
         vis_on_ || trace_ || IdView() || debug_pixels || g_shader_hooks) {
         Backend::DrawBillboards(s, indices, bounds, instances);
@@ -3909,7 +3986,7 @@ static bool ReadOnlyDepthStencil(const State& s) {
 #ifdef NGB_DIRECT3D
 bool VulkanBackend::DrawParticleQuads(State& s, std::span<const ParticleQuadRun> runs,
                                       std::span<const BillboardInstance> poses) {
-    static const bool debug = std::getenv("NGB_D3D_PSDEBUG") != nullptr;
+    static const bool debug = ngb_diagnostic_env("NGB_D3D_PSDEBUG") != nullptr;
     const auto& t = s.tss[0];
     if (runs.size() < 2 || poses.size() > kBillboardsPerDraw || debug || vis_on_ || trace_ ||
         IdView() || g_shader_hooks || s.base_vertex || !s.rt.header ||
@@ -4069,8 +4146,15 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     Sample sample{cp.draw_us,cp.draw_cpu,take?ngb_elapsed_ns():0,take?ngb_combat_cpu_us():0};
 #endif
     if (!pk_given_) CapturePeek(s, pk_);
+#ifndef NGB_FAULT_ONLY
     st_.draws++;
-    if (!particles && !Assemble(s, prim, start, count, indices, asm_, bounds)) { st_.noasm++; return; }
+#endif
+    if (!particles && !Assemble(s, prim, start, count, indices, asm_, bounds)) {
+#ifndef NGB_FAULT_ONLY
+        st_.noasm++;
+#endif
+        return;
+    }
 #ifdef NGB_DIRECT3D
     MaybeSubmit(s);
 #endif
@@ -4102,7 +4186,12 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     Target* ds = s.zs.header && s.rs[kRsZEnable] | s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && ds && (rt->img.w != ds->img.w || rt->img.h != ds->img.h || rt->samples != ds->samples))
         ds = nullptr;                                  // as BeginRendering has it
-    if (!rt && !ds) { st_.notarget++; return; }
+    if (!rt && !ds) {
+#ifndef NGB_FAULT_ONLY
+        st_.notarget++;
+#endif
+        return;
+    }
     const Target& target = rt ? *rt : *ds;
     const float sx = float(target.img.w) / target.gw, sy = float(target.img.h) / target.gh;
     const bool unequal_scale = sx != sy;
@@ -4120,7 +4209,9 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         spark_quad=ExpandSpark(s,spark_ends,float(SparkAspect()/(16.0/9.0)),width,spark_vertices,spark_assembled);
     }
     Assembled& a=spark_quad?spark_assembled:geometry;
+#ifndef NGB_FAULT_ONLY
     rt_draws_[s.rt.data]++;
+#endif
 #ifdef NGB_RIGID_CLIP
     // Keep game visibility reports and optional glow passes intact. Vertices
     // are tested on the render thread, where their current bytes are consumed.
@@ -4151,7 +4242,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     VkImageView views[4]{};
     bool from_target[4]{};
     unsigned sample_mask = 15;
-    static const char* psdbg = std::getenv("NGB_D3D_PSDEBUG");
+    static const char* psdbg = ngb_diagnostic_env("NGB_D3D_PSDEBUG");
 #ifdef NGB_DIRECT3D
     // Binding an unused target can end a render pass and copy its contents. The
     // combiner may still use this stage's constants, so retain its arithmetic.
@@ -4318,7 +4409,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     if (points) vkey ^= 0x9D7E0000;
     if (rectangular_point) vkey ^= kRectangularPointKey;
     if (spark_quad) vkey ^= 0x53A4B197E42D061Bull;
-    static const bool spritelog = std::getenv("NGB_D3D_SPRITELOG") != nullptr;
+    static const bool spritelog = ngb_diagnostic_env("NGB_D3D_SPRITELOG") != nullptr;
     if (sprite && spritelog) {   // NGB_D3D_SPRITELOG: each point sprite setup once, every stage (#51)
         static std::set<uint64_t> told;
         uint64_t k = uint64_t(s.textures[0]) << 32 ^ s.textures[3] ^ uint64_t(s.tss[0][kTssColorOp]) << 8;
@@ -4360,7 +4451,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         // rebuilds those (its record has no quad flag; the step does nothing unless QuadSnap turns it on)
         if (quad || (!prog && a.pretransformed)) src = QuadHlsl(std::move(src));
         if (points) src = PointHlsl(std::move(src), prog ? 0 : a.pretransformed ? 2 : 1, rectangular_point);
-        static const char* dump = std::getenv("NGB_D3D_SHADERDUMP");
+        static const char* dump = ngb_diagnostic_env("NGB_D3D_SHADERDUMP");
         if (dump) {
             char path[512];
             std::snprintf(path, sizeof(path), "%s/vs_%016llx.hlsl", dump, (unsigned long long)vkey);
@@ -4373,7 +4464,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     for (int i = 0; i < 4 && quad; i++)   // a screen quad's linearly filtered textures (QuadSnap's alpha weighting)
         if (info[i].kind == kTex2D && !info[i].shadow && (s.tss[size_t(i)][kTssMagFilter] >= 2 || aniso_level_ > 0))
             info[i].flags |= kTexLinear;
-    static const bool bumplog = std::getenv("NGB_D3D_BUMPLOG") != nullptr;
+    static const bool bumplog = ngb_diagnostic_env("NGB_D3D_BUMPLOG") != nullptr;
     if ((info[0].flags & kTexSigned) && bumplog) {   // the water's stage 0 sampling (#16)
         static int n;
         if (n++ < 6) {
@@ -4382,6 +4473,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                          t[kTssMinFilter], t[kTssMipFilter], t[kTssMaxMipLevel], t[kTssMipLodBias], t[kTssAddressU], t[kTssAddressV]);
         }
     }
+#ifndef NGB_FAULT_ONLY
     if (bumpcheck_ && (info[0].flags & kTexSigned) && bump_key_) {   // the water's ripple map, as the shader is about to read it
         auto bit = textures_.find(bump_key_);
         if (bit != textures_.end()) {
@@ -4390,6 +4482,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             BumpCheck(bit->second, "at the water draw");
         }
     }
+#endif
     static bool noshadow = std::getenv("NGB_D3D_NOSHADOW") != nullptr;   // debugging: no shadow-map passes
     if (noshadow && (info[0].shadow || info[1].shadow || info[2].shadow || info[3].shadow)) return;
     PixelKey pk = MakePixelKey(s, info);
@@ -4593,7 +4686,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                 : "return float4(i.d0.rgb, 1);";
             src = src.substr(0, at) + "float4 main(VOut i) : SV_Target { " + body + " }\n";
         }
-        static const char* dump = std::getenv("NGB_D3D_SHADERDUMP");
+        static const char* dump = ngb_diagnostic_env("NGB_D3D_SHADERDUMP");
         if (dump) {
             char path[512];
             std::snprintf(path, sizeof(path), "%s/ps_%016llx.hlsl", dump, (unsigned long long)pkey);
@@ -4682,7 +4775,9 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                     float scale = std::max(sx, sy);
                     pull_slope = -SectionSlope() * std::max(scale, 1.0f);
                     pull_steps = -SectionPull();
+#ifndef NGB_FAULT_ONLY
                     section_pulled_++;
+#endif
                 }
             }
         }
@@ -4783,8 +4878,10 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     }
     async_now_ = false;
     if (!pipe) {
+#ifndef NGB_FAULT_ONLY
         st_.nopipe++;
         if (async_) skipped_++;
+#endif
         return;
     }
     if (glow_pass && GlowSoftenMode()) {
@@ -4824,7 +4921,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
     }
     Color(SimpleState(s, kMPsFinalConstant0), c.pc[16]);
     Color(SimpleState(s, kMPsFinalConstant1), c.pc[17]);
-    static const bool psclog = std::getenv("NGB_D3D_PSCLOG") != nullptr;
+    static const bool psclog = ngb_diagnostic_env("NGB_D3D_PSCLOG") != nullptr;
     if (s.ps && psclog) {   // debugging: each pixel shader's combiner constants, once (#29)
         static std::set<uint64_t> told;
         uint64_t k = uint64_t(s.ps->handle) << 32 ^ SimpleState(s, kMPsConstant0);
@@ -4924,7 +5021,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                 if (cw > 0 && ch > 0 && paused_now_) paused_cover_ += cw * ch / (w * h);
             }
             // NGB_HUD_LOG=<file>: while it exists, one frame's screen-space draws (debugging)
-            static const char* hudfile = std::getenv("NGB_HUD_LOG");
+            static const char* hudfile = ngb_diagnostic_env("NGB_HUD_LOG");
             static uint32_t hudframe = 0;
             if (hudfile && n) {
                 if (!hudframe && access(hudfile, F_OK) == 0) { hudframe = presents_ + 1; std::remove(hudfile); }
@@ -4936,7 +5033,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             }
             // NGB_HUD_RATIO_LOG=1 (debugging): each distinct 2D draw not drawn texel for pixel, its width to its
             // height against its texels' (the game's letters are 0.85 by design)
-            static int rlog = std::getenv("NGB_HUD_RATIO_LOG") != nullptr;
+            static int rlog = ngb_diagnostic_env("NGB_HUD_RATIO_LOG") != nullptr;
             if (rlog && n && s.textures[0] && (a.regs >> 9) & 1) {
                 const VertexElement& te = a.elements[9];
                 TextureDesc td;
@@ -4987,7 +5084,9 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                     pic_tex_ = s.textures[0];
                     if (x0 <= pic_x1_ + 1 && pic_x1_ >= w - 4) {
                         threed_ = 0;
+#ifndef NGB_FAULT_ONLY
                         ngb_frame_3d_draws = 0;
+#endif
                     }
                 }
             }
@@ -5068,20 +5167,27 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             }
         }
     }
+#ifndef NGB_FAULT_ONLY
     if (rt && rt->gw >= 640) ngb_frame_draws++;
     if (!a.pretransformed && rt && rt->gw < 640) offscreen3d_++;
+#endif
     if (!a.pretransformed && rt && rt->gw >= 640) {
-        static const bool viewlog = std::getenv("NGB_D3D_VIEWLOG") != nullptr;   // debugging: the camera's direction
+#ifndef NGB_FAULT_ONLY
+        static const bool viewlog = ngb_diagnostic_env("NGB_D3D_VIEWLOG") != nullptr;   // debugging: the camera's direction
         if (viewlog) {   // the view matrix's third column: where the camera looks, in the world
             const float* v = s.transforms[2].data();
             view_yaw_ = std::atan2(v[2], v[10]) * 57.2958f;
             view_pitch_ = std::asin(std::clamp(v[6], -1.0f, 1.0f)) * 57.2958f;
             view_seen_ = true;
         }
+#endif
         threed_++;
+#ifndef NGB_FAULT_ONLY
         ngb_frame_3d_draws++;
+#endif
         last3d_now_ = st_.drawn;
     }
+#ifndef NGB_FAULT_ONLY
     if (int(presents_) == g_step_frame && !dump_dir_.empty() && !prog && !a.pretransformed) {
         // the stepped frame (NGB_D3D_STEP): each fixed-function draw's matrices and raw positions, to compare two
         // meshes' depths the console's way and this renderer's (dump_dir/vertices.txt)
@@ -5128,6 +5234,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             std::fflush(vf);
         }
     }
+#endif
     // This fixed vertex format supplies position, diffuse colour and UV. Its
     // ordinary triangle shader never reads the programmable vertex registers.
     const bool unlit_mesh = s.vs_handle == 0x142 && !s.ps && !g_shader_hooks &&
@@ -5234,6 +5341,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             if (particles->tile_slots & (1u << i)) std::memcpy(&c.pc[2*i], particles->tiles[i].data(), sizeof particles->tiles[i]);
         c.pc[8][0] = std::bit_cast<float>(particles->tile_slots);
     }
+#ifndef NGB_FAULT_ONLY
     bool id_opaque = !a.pretransformed && k.zen && k.zwrite && !k.blend && a.topology == Topology::Triangles &&
                      rt && rt->gw >= 640;
     bool id_dumping = !dump_dir_.empty() && presents_ + 1 >= dump_from_ && presents_ + 1 < dump_from_ + dump_count_;
@@ -5284,6 +5392,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
             legend.clear();
         }
     }
+#endif
     VkDeviceSize dc = UploadReused(dc_reuse_, &c, sizeof(c), ringAlign_);
 
     // the vertices and indices
@@ -5398,7 +5507,8 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         ParticleScissor(a, *hull, tile, c.wvp, any.w, any.h, sc, use_windows ? &windows : nullptr);
         if (use_windows) d_.vkCmdSetDiscardRectangleEXT(cmd_,0,kParticleWindowCount,windows.data());
     }
-    static int logn = std::getenv("NGB_D3D_LOGDRAWS") ? std::atoi(std::getenv("NGB_D3D_LOGDRAWS")) : 0;
+#ifndef NGB_FAULT_ONLY
+    static int logn = ngb_diagnostic_env("NGB_D3D_LOGDRAWS") ? std::atoi(ngb_diagnostic_env("NGB_D3D_LOGDRAWS")) : 0;
     if (logn > 0) {
         logn--;
         std::fprintf(stderr, "[D3D] draw prim %u count %u regs %04X pre %d prog %d buffers %u index %u target %ux%u "
@@ -5420,6 +5530,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                 std::fprintf(stderr, "\n");
             }
     }
+#endif
     SetScissor(sc);
     float bf[4];
     Color(SimpleState(s, kMBlendColor), bf);
@@ -5464,13 +5575,14 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
                          rt->addr, rt->gw, rt->gh, rt->img.w, rt->img.h);
     }
     if (rt && ContinuousGlowEnabled()) ApplyContinuousGlow(s,a,count,*rt,c);
+#ifndef NGB_FAULT_ONLY
     // NGB_D3D_STEP=frame,every: the target after every so many draws of that frame
     static int step_every = -1;
     if (step_every == -1) {
         step_every = 25;
-        if (const char* e = std::getenv("NGB_D3D_STEP")) std::sscanf(e, "%d,%d", &g_step_frame, &step_every);
+        if (const char* e = ngb_diagnostic_env("NGB_D3D_STEP")) std::sscanf(e, "%d,%d", &g_step_frame, &step_every);
     }
-    static bool trace_pre_only = std::getenv("NGB_TRACE_PRE") != nullptr;   // only screen-space draws
+    static bool trace_pre_only = ngb_diagnostic_env("NGB_TRACE_PRE") != nullptr;   // only screen-space draws
     if (trace_ && rt && rt->gw == 512 && rt->gh == 512 && from_target[0]) trace_pic_until_ = presents_ + 4;
     static uint32_t trace_last_rt = 0;
     bool rt_change = s.rt.data != trace_last_rt;
@@ -5599,6 +5711,7 @@ void VulkanBackend::DrawGeometry(const State& s, uint32_t prim, uint32_t start, 
         std::snprintf(name, sizeof(name), "step_%05u_%04u_%08X", presents_, st_.drawn, s.rt.data);
         Dump(*rt, name);
     }
+#endif
 }
 
 void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, const uint8_t* src_rects,
@@ -5772,7 +5885,7 @@ void VulkanBackend::Dump(Target& t, const char* name) {
             std::fwrite(row.data(), 1, row.size(), f);
         }
         std::fclose(f);
-        static bool alpha = std::getenv("NGB_D3D_DUMP_ALPHA") != nullptr;   // debugging: the alpha too, as PGM
+        static bool alpha = ngb_diagnostic_env("NGB_D3D_DUMP_ALPHA") != nullptr;   // debugging: the alpha too, as PGM
         if (alpha && !t.img.depth) {
             std::string ap = std::string(path) + ".alpha.pgm";
             if (FILE* g = std::fopen(ap.c_str(), "wb")) {
@@ -5964,7 +6077,7 @@ void VulkanBackend::HudGroup(float w, float h) {
                           hud_memory_.end());
         if (hud_memory_.size() > 64) hud_memory_.erase(hud_memory_.begin(), hud_memory_.end() - 64);
     }
-    static int trace = std::getenv("NGB_HUD_GROUP_TRACE") != nullptr;
+    static int trace = ngb_diagnostic_env("NGB_HUD_GROUP_TRACE") != nullptr;
     if (trace) {   // debugging: each change in what the HUD keeps to
         std::string sig = std::to_string(n) + (hud_panel_ ? " PANEL" : "");
         for (const HudElem& e : elems) {
@@ -5978,7 +6091,7 @@ void VulkanBackend::HudGroup(float w, float h) {
         if (sig != last) std::fprintf(stderr, "[HUDTRACE] %u cover %.2f %s\n", presents_, hud_box_cover_, sig.c_str());
         last = sig;
     }
-    static int log = std::getenv("NGB_HUD_GROUP_LOG") != nullptr;
+    static int log = ngb_diagnostic_env("NGB_HUD_GROUP_LOG") != nullptr;
     if (log && presents_ % 120 == 0)
         std::fprintf(stderr, "[HUDGROUP] cover %.2f\n", hud_box_cover_);
     if (log && presents_ % 120 == 0)
@@ -5989,6 +6102,7 @@ void VulkanBackend::HudGroup(float w, float h) {
     hud_boxes_.clear();
 }
 
+#ifndef NGB_FAULT_ONLY
 void VulkanBackend::TraceFrame(Target& t) {
     const uint32_t w = 360, h = 240;
     if (!trace_img_.image)
@@ -6012,6 +6126,7 @@ void VulkanBackend::TraceFrame(Target& t) {
     trace_img_.layout = tt.img.layout;
     dump_dir_ = saved;
 }
+#endif
 
 #ifdef NGB_DIRECT3D
 void VulkanBackend::QueueScanout(const Surface& front) {
@@ -6127,14 +6242,15 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
         rigid_skipped_=0;
     }
 #endif
+#ifndef NGB_FAULT_ONLY
     id_count_ = 0;
     if (id_file_) std::fflush(id_file_);
-    static const bool section_log = std::getenv("NGB_D3D_SECTION_LOG") != nullptr;
+    static const bool section_log = ngb_diagnostic_env("NGB_D3D_SECTION_LOG") != nullptr;
     if (SectionPull() > 0 && section_log && presents_ % 120 == 0)
         std::fprintf(stderr, "[SECTION] %u draws pulled\n", section_pulled_);
     section_pulled_ = 0;
     {   // NGB_TRACE_FILE=<file>: its appearing starts a recording too (headless tests)
-        static const char* tf = std::getenv("NGB_TRACE_FILE");
+        static const char* tf = ngb_diagnostic_env("NGB_TRACE_FILE");
         if (tf && access(tf, F_OK) == 0) {
             std::remove(tf);
             ngb_trace_request = 1;
@@ -6142,16 +6258,16 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
     }
     if (ngb_trace_request && !trace_) {   // F7: start recording
         ngb_trace_request = 0;
-        const char* home = std::getenv("NGB_TRACE_DIR");
+        const char* home = ngb_diagnostic_env("NGB_TRACE_DIR");
         if (!home) home = ngb_home();
         for (int n = 1; n < 1000 && !trace_; n++) {
             trace_dir_ = std::string(home ? home : ".") + "/ngb-trace-" + std::to_string(n);
             if (ngb_mkdir(trace_dir_.c_str()) == 0) trace_ = std::fopen((trace_dir_ + "/draws.txt").c_str(), "w");
         }
-        trace_left_ = std::getenv("NGB_TRACE_FRAMES") ? std::atoi(std::getenv("NGB_TRACE_FRAMES")) : 300;
+        trace_left_ = ngb_diagnostic_env("NGB_TRACE_FRAMES") ? std::atoi(ngb_diagnostic_env("NGB_TRACE_FRAMES")) : 300;
         std::fprintf(stderr, "[TRACE] recording %d frames to %s\n", trace_left_, trace_dir_.c_str());
     }
-    static bool hitchlog = std::getenv("NGB_D3D_HITCHLOG") != nullptr;   // debugging: frames held up by compiling
+    static bool hitchlog = ngb_diagnostic_env("NGB_D3D_HITCHLOG") != nullptr;   // debugging: frames held up by compiling
     if (hitchlog && skipped_)
         std::fprintf(stderr, "[HITCH] frame %u: %u draws left out while their shaders are made\n", presents_,
                      skipped_.exchange(0));
@@ -6177,12 +6293,14 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
     }
     compile_us_ = 0;
     compiles_ = pipes_made_ = 0;
+#endif
     // Every five minutes at most (and at exit): even off the frame, copying out a driver cache of tens of
     // MB (Nvidia) every ten seconds left a second of doubled frames each time (#17).
     // (The first after a minute: the save at exit does not run when the process ends without taking the
     // renderer down, and a session shorter than five minutes would never keep its pipelines.)
     if (pipes_since_save_ && presents_ - pcache_saved_ > (pcache_saved_ ? 5 * 60 * 60 : 60 * 60)) CacheSavePipelinesSoon();
     ReadQuality();
+#ifndef NGB_FAULT_ONLY
     if (!dump_dir_.empty()) {
         std::string trig = dump_dir_ + "/step.now";
         if (FILE* f = std::fopen(trig.c_str(), "r")) {
@@ -6215,14 +6333,18 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
         std::fprintf(stderr, "[D3D] constants reused %u, copied %u\n", reuse_hits_, reuse_misses_);
         reuse_hits_ = reuse_misses_ = 0;
     }
+#endif
+    st_.drawn = 0;
+#ifndef NGB_FAULT_ONLY
     st_ = {};
     rt_draws_.clear();
-    static uint32_t every = std::getenv("NGB_D3D_DUMP_EVERY") ? uint32_t(std::atoi(std::getenv("NGB_D3D_DUMP_EVERY"))) : 1;
+    static uint32_t every = ngb_diagnostic_env("NGB_D3D_DUMP_EVERY") ? uint32_t(std::atoi(ngb_diagnostic_env("NGB_D3D_DUMP_EVERY"))) : 1;
     if (!dump_dir_.empty() && presents_ >= dump_from_ && presents_ < dump_from_ + dump_count_ &&
         (presents_ - dump_from_) % std::max(every, 1u) == 0) {
         Target* t = EnsureTarget(front, false);
         if (t) Dump(*t);
     }
+#endif
     Image* show = nullptr;
     if (shared_) {
         // the frame for the presenter: a copy, so the next frame's draws into this buffer
@@ -6243,11 +6365,13 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
             // the menus' 16:9 look on a wider screen (21:9): black beyond the 16:9 middle -- the game behind a
             // menu too, as at 16:9
-            static int mode_log = std::getenv("NGB_MODE_LOG") ? std::atoi(std::getenv("NGB_MODE_LOG")) : 0;
+#ifndef NGB_FAULT_ONLY
+            static int mode_log = ngb_diagnostic_env("NGB_MODE_LOG") ? std::atoi(ngb_diagnostic_env("NGB_MODE_LOG")) : 0;
             if (mode_log && (mode_log > 1 || presents_ % 30 == 0))
                 std::fprintf(stderr, "[MODE] %u stretched %d screen %d 3d %u (off-screen %u) draws %d paused %d cover %.2f\n",
                              presents_, pk_.stretched, ScreenFrame(threed_), threed_, offscreen3d_,
                              ngb_frame_draws, paused_now_, paused_cover_);
+#endif
             float bars = 0, bars_y = 0;
             if (pk_.stretched && ScreenFrame(threed_) && t->gw >= 640) {   // (not in play: 3D the screen's shape)
                 float km = pk_.hud_shape * 4.0f / 3.0f, ky = 0.75f / pk_.hud_shape;
@@ -6304,12 +6428,15 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
     paused_cover_ = 0;
     pic_tex_ = 0;
     pic_x1_ = -1;
+#ifndef NGB_FAULT_ONLY
     offscreen3d_ = 0;
     __atomic_store_n(&ngb_frame_done_2d, ngb_frame_draws > 0 && ngb_frame_3d_draws < 30, __ATOMIC_RELAXED);
     ngb_frame_draws = ngb_frame_3d_draws = 0;
+#endif
     hud_cover_ = 0;
+#ifndef NGB_FAULT_ONLY
     if (trace_) {
-        static const char* nopic = std::getenv("NGB_TRACE_NOPIC");
+        static const char* nopic = ngb_diagnostic_env("NGB_TRACE_NOPIC");
         if (!nopic || (!std::strcmp(nopic, "copy") && presents_ <= trace_pic_until_))
             if (Target* t = EnsureTarget(front, false)) TraceFrame(*t);
         if (--trace_left_ <= 0) {
@@ -6322,6 +6449,7 @@ void VulkanBackend::Present(const Surface& front, void (*consumed)(void*), void*
         std::fprintf(stderr, "[VIEW] %u yaw %.2f pitch %.2f\n", presents_, view_yaw_, view_pitch_);
         view_seen_ = false;
     }
+#endif
 #ifdef NGB_DIRECT3D
     QueueScanout(front);
     // Draw input and the scanout request now belong to Vulkan. The title can
@@ -6569,7 +6697,9 @@ void VulkanBackend::CacheOpen() {
         }
         if (append_recipes) recipes_ = OpenAppend(dir + "/recipes.bin");
         if (append_spirv) spirv_ = OpenAppend(dir + "/spirv.bin");
+#ifndef NGB_FAULT_ONLY
         material_log_ = std::fopen((dir + "/materials.csv").c_str(), "a");
+#endif
     }
     // Vulkan's pipeline cache, with what was saved
     std::vector<uint8_t> pc = dir.empty() ? std::vector<uint8_t>() : ReadFile(dir + "/pipelines.bin", true);
@@ -6591,11 +6721,13 @@ void VulkanBackend::CacheOpen() {
         pci.pInitialData = nullptr;
         d_.vkCreatePipelineCache(dev_, &pci, nullptr, &pcache_);
     }
-    if (const char* sr = std::getenv("NGB_D3D_SEED_RECORD")) seed_out_ = OpenAppend(sr);
+    if (const char* sr = ngb_diagnostic_env("NGB_D3D_SEED_RECORD")) seed_out_ = OpenAppend(sr);
     cache_writer_.Own(recipes_);
     cache_writer_.Own(spirv_);
     cache_writer_.Own(seed_out_);
+#ifndef NGB_FAULT_ONLY
     cache_writer_.Own(material_log_);
+#endif
     cache_writer_.Start();
     if (material_log_) {
         char line[256];

@@ -1,5 +1,4 @@
 #include "runtime.h"
-#include "profile.h"
 #include "audio_output.h"
 #include "frontend_input.h"
 #include "scanout.h"
@@ -17,9 +16,7 @@
 
 #ifdef __SWITCH__
 #include <switch.h>
-#include "diagnostics_flag.h"
-#include "player_diagnostics.h"
-int ngb_diagnostics_enabled;
+#include "error_log.h"
 #ifdef NGB_PLAYER_BUILD
 static atomic_uint commands;
 #include "settings_panel.inc"
@@ -27,7 +24,6 @@ static atomic_uint commands;
 #include "loading.inc"
 static atomic_bool finished;
 static int boot_status;
-static FILE *boot_log;
 static const char *startup_error;
 static atomic_bool input_stop, game_view, gameplay_controls;
 void ngb_frontend_menu_controls(void) {
@@ -36,340 +32,6 @@ void ngb_frontend_menu_controls(void) {
 #ifndef NGB_PLAYER_BUILD
 static atomic_uint commands;
 #endif
-static u64 launch_tick;
-
-#ifdef NGB_DIRECT3D
-static Result thread_ticks(Handle handle, u64 *value)
-{
-    return svcGetInfo(value, hosversionAtLeast(13, 0, 0) ? InfoType_ThreadTickCount :
-                      InfoType_ThreadTickCountDeprecated, handle, TickCountInfo_Total);
-}
-
-/* Sample one thread at a time. Both profiles stay in RAM until exit. */
-extern char _start[];
-/* Boundaries are guest flips, so light scenes cannot dilute combat samples. */
-static const struct { unsigned first, last; } profile_windows[] = {
-    {1, 120}, {121, 720}, {721, 840}, {1801, 1920}
-};
-#define PROFILE_WINDOWS (sizeof(profile_windows) / sizeof(profile_windows[0]))
-static atomic_uint current_window; /* one-based; 0 means off */
-static atomic_uint profile_frame, completed_windows;
-static unsigned sampled_window; /* UI thread only */
-enum { STACK_DEPTH = 48 };
-typedef struct {
-    uint32_t pc, lr, callers[STACK_DEPTH];
-    unsigned scope, depth, frame, worker_id;
-    uint64_t wall_tick, cpu_tick;
-} StackSample;
-typedef struct {
-    StackSample samples[768];
-    Result clock_error;
-    unsigned count;
-    uint64_t ticks;
-    Result error;
-} CpuProfile;
-static CpuProfile guest_profiles[PROFILE_WINDOWS], render_profiles[PROFILE_WINDOWS];
-
-/* The longest window is 600 frames. One boundary is shared by adjacent frames. */
-typedef struct { uint64_t wall, cpu, entries, polls, switches, skips; unsigned draws; Result rc; } FrameMark;
-static FrameMark frame_marks[PROFILE_WINDOWS][601];
-static unsigned mark_count[PROFILE_WINDOWS];
-
-#ifdef NGB_PLAYER_BUILD
-#include "mission_perf.inc"
-#ifdef NGB_COMBAT_PERF
-#include "combat_perf.inc"
-#endif
-#endif
-
-void ngb_profile_next_frame(unsigned frame, unsigned draws)
-{
-    if (frame==1) atomic_store(&gameplay_controls,true);
-    if (!boot_log) return;
-    unsigned active = 0;
-    FrameMark mark = {0};
-    for (unsigned i = 0; i < PROFILE_WINDOWS; ++i) {
-        unsigned first = profile_windows[i].first, last = profile_windows[i].last;
-        if (frame < first || frame > last + 1) continue;
-        if (!mark.wall) {
-            mark.wall = armGetSystemTick();
-            mark.rc = thread_ticks(threadGetSelf()->handle, &mark.cpu);
-            mark.draws = draws;
-            ngb_profile_work_counts(&mark.entries, &mark.polls, &mark.switches, &mark.skips);
-        }
-        unsigned index = frame - first;
-        frame_marks[i][index] = mark;
-        mark_count[i] = index + 1;
-        if (frame <= last) active = i + 1;
-        else atomic_store(&completed_windows, i + 1);
-    }
-    atomic_store(&profile_frame, frame);
-    atomic_store(&current_window, active);
-}
-
-static uint32_t module_offset(uint64_t address)
-{
-    uintptr_t base = (uintptr_t)_start;
-    return address >= base && address - base < UINT32_MAX ? (uint32_t)(address - base) : UINT32_MAX;
-}
-
-/* Unwind AAPCS64 frame records only within the paused thread's actual
- * stack. Cooperative Xbox threads and XAPI fibers have separate stacks. */
-static unsigned capture_callers(uint32_t *callers, unsigned capacity, const ThreadContext *ctx,
-                                Thread *worker, bool guest)
-{
-    uintptr_t base = (uintptr_t)worker->stack_mirror;
-    uintptr_t end = base && ctx->sp >= base && ctx->sp - base < worker->stack_sz ?
-                    base + worker->stack_sz : 0;
-    if (!end && guest) end = ngb_profile_fiber_stack_end(ctx->sp);
-    unsigned depth = 0;
-    uintptr_t fp = ctx->fp, floor = ctx->sp;
-    while (depth < capacity && fp >= floor && fp < end && end - fp >= 16 && !(fp & 15)) {
-        uintptr_t pair[2];
-        memcpy(pair, (const void *)fp, sizeof(pair));
-        if (pair[1] < 4 || (pair[1] & 3)) break;
-        uint32_t caller = module_offset(pair[1] - 4);
-        if (caller == UINT32_MAX) break;
-        callers[depth++] = caller;
-        floor = fp + 16;
-        fp = pair[0];
-    }
-    return depth;
-}
-
-#ifdef NGB_PLAYER_BUILD
-// UI-owned buffer; the guest never takes a lock or writes this trace.
-static int mp_pc_enabled;
-static struct { unsigned id,pc,lr,cost_us,rc; } mp_pc[1024];
-static unsigned mp_pc_count,mp_pc_saved;
-#ifdef NGB_COMBAT_PERF
-/* UI sampler: only query context while paused; release before recording. */
-static void combat_pc(Thread *thread, unsigned renderer)
-{
-    enum { CALLERS = 12 };
-    ThreadContext ctx;
-    uint64_t start = ngb_elapsed_ns();
-    uint64_t row[7 + CALLERS] = {start / 1000, renderer, UINT32_MAX, UINT32_MAX};
-    uint32_t callers[CALLERS];
-    unsigned depth = 0;
-    Result rc = threadPause(thread);
-    if (R_SUCCEEDED(rc)) {
-        rc = threadDumpContext(&ctx, thread);
-        if (R_SUCCEEDED(rc)) {
-            row[2] = module_offset(ctx.pc.x);
-            row[3] = module_offset(ctx.lr);
-            depth = capture_callers(callers, CALLERS, &ctx, thread, renderer == 0);
-        }
-        Result resumed = threadResume(thread);
-        if (R_FAILED(resumed)) rc = resumed;
-    }
-    row[4] = (ngb_elapsed_ns() - start) / 1000;
-    row[5] = rc;
-    row[6] = depth;
-    for (unsigned i = 0; i < depth; ++i) row[7 + i] = callers[i];
-    ngb_combat_row('P', row, sizeof row / sizeof row[0]);
-}
-static void combat_render_pc(void *th){combat_pc(th,1);}
-static void combat_sample(Thread *guest){
-    static uint64_t next,clock_due;static unsigned seq;
-    if(!ngb_combat_active())return;
-    uint64_t now=ngb_elapsed_ns();
-    if(now>=clock_due){
-        uint64_t v[7]={now/1000};const PcvModuleId id[]={PcvModuleId_CpuBus,PcvModuleId_GPU,PcvModuleId_EMC};
-        Result init=clkrstInitialize();
-        for(unsigned i=0;i<3;i++){
-            ClkrstSession sess;u32 hz=0;Result rc=init;
-            if(R_SUCCEEDED(rc))rc=clkrstOpenSession(&sess,id[i],3);
-            if(R_SUCCEEDED(rc)){rc=clkrstGetClockRate(&sess,&hz);clkrstCloseSession(&sess);}
-            v[i+1]=hz;v[i+4]=rc;
-        }
-        if(R_SUCCEEDED(init))clkrstExit();
-        ngb_combat_row('C',v,7);clock_due=now+5000000000ull;
-    }
-    if(now<next || !envIsSyscallHinted(0x32) || !envIsSyscallHinted(0x33))return;
-    next=now+(97000000u+((++seq*2654435761u)%43000000u));
-    if(seq&1)combat_pc(guest,0);else ngb_direct_visit_worker(combat_render_pc);
-}
-#endif
-static void mission_pc_tick(Thread *guest){
-    static uint64_t due;
-    static unsigned jitter=0x50a143;
-    unsigned id=atomic_load(&mp_ui_id);
-    if(!id || mp_pc_count==1024)return;
-    uint64_t now=armGetSystemTick();
-    if(now<due)return;
-    jitter=1664525u*jitter+1013904223u;
-    due=now+armNsToTicks(43000000u+(jitter%41000000u));
-    ThreadContext ctx;
-    Result rc=threadPause(guest);
-    unsigned pc=UINT32_MAX,lr=UINT32_MAX;
-    if(R_SUCCEEDED(rc)){
-        // Recheck after suspension: the iteration may already have ended.
-        id=atomic_load(&mp_ui_id);
-        rc=threadDumpContext(&ctx,guest);
-        if(R_SUCCEEDED(rc)){pc=module_offset(ctx.pc.x);lr=module_offset(ctx.lr);}
-        Result resumed=threadResume(guest);
-        if(R_FAILED(resumed))rc=resumed;
-    }
-    if(id || R_FAILED(rc)){
-        mp_pc[mp_pc_count++]=(typeof(mp_pc[0])){id,pc,lr,armTicksToNs(armGetSystemTick()-now)/1000,rc};
-        if(R_FAILED(rc))mp_pc_enabled=0;
-    }
-}
-static void mission_pc_save(void){
-    if(mp_pc_saved==mp_pc_count)return;
-    FILE *f=fopen(NGB_LOG_DIR "/menu-pc.csv",mp_pc_saved?"a":"w");
-    if(!f)return;
-    if(!mp_pc_saved)fputs("iteration,pc_offset,lr_offset,sample_us,rc\n",f);
-    for(;mp_pc_saved<mp_pc_count;mp_pc_saved++){
-        const typeof(mp_pc[0])*v=&mp_pc[mp_pc_saved];
-        fprintf(f,"%u,%08x,%08x,%u,%08x\n",v->id,v->pc,v->lr,v->cost_us,v->rc);
-    }
-    fclose(f);
-}
-#endif
-
-static void sample_thread(CpuProfile *profile, Thread *worker, bool guest)
-{
-    if (R_FAILED(profile->error) || profile->count >= sizeof(profile->samples)/sizeof(profile->samples[0])) return;
-    StackSample *sample = &profile->samples[profile->count];
-    uint64_t now = armGetSystemTick();
-    ThreadContext ctx;
-    profile->error = threadPause(worker);
-    if (R_FAILED(profile->error)) return;
-    profile->error = threadDumpContext(&ctx, worker);
-    if (R_SUCCEEDED(profile->error)) {
-        sample->wall_tick = now;
-        sample->frame = atomic_load(&profile_frame);
-        sample->scope = ngb_direct_sample_scope();
-        sample->worker_id = guest ? ngb_profile_worker_id() : 0;
-        sample->pc = module_offset(ctx.pc.x);
-        sample->lr = module_offset(ctx.lr);
-        if (R_SUCCEEDED(profile->clock_error))
-            profile->clock_error = thread_ticks(worker->handle, &sample->cpu_tick);
-        sample->depth = capture_callers(sample->callers, STACK_DEPTH, &ctx, worker, guest);
-    }
-    Result resumed = threadResume(worker);
-    profile->ticks += armGetSystemTick() - now;
-    if (R_FAILED(resumed)) profile->error = resumed;
-    if (R_SUCCEEDED(profile->error)) ++profile->count;
-}
-
-static void sample_render_worker(void *worker) { sample_thread(&render_profiles[sampled_window], worker, false); }
-
-/* Record the clock selected by the system during gameplay. This only reads
- * clkrst; absent service access must not interfere with the sampler. */
-static void log_game_clocks(unsigned first_frame)
-{
-    Result rc = clkrstInitialize();
-    if (R_FAILED(rc)) {
-        fprintf(boot_log, "[CLOCK] first=%u unavailable=%08x\n", first_frame, rc);
-        return;
-    }
-    const PcvModuleId modules[] = { PcvModuleId_CpuBus, PcvModuleId_GPU };
-    u32 hz[2] = {0};
-    for (unsigned i = 0; i < 2; ++i) {
-        ClkrstSession session;
-        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3))) {
-            clkrstGetClockRate(&session, &hz[i]);
-            clkrstCloseSession(&session);
-        }
-    }
-    clkrstExit();
-    fprintf(boot_log, "[CLOCK] first=%u cpu_hz=%u gpu_hz=%u\n", first_frame, hz[0], hz[1]);
-}
-
-static void sample_guest_thread(Thread *worker)
-{
-    static uint64_t next_tick;
-    unsigned w = atomic_load(&current_window);
-    if (!w || atomic_load(&finished)) return;
-    static unsigned clock_window;
-    if (w != clock_window) {
-        clock_window = w;
-        log_game_clocks(profile_windows[w - 1].first);
-    }
-    sampled_window = w - 1;
-    CpuProfile *guest = &guest_profiles[w-1], *render = &render_profiles[w-1];
-    if (R_FAILED(guest->error) && R_FAILED(render->error)) return;
-    uint64_t now = armGetSystemTick();
-    if (now < next_tick) return;
-    uint64_t interval_ms = profile_windows[w - 1].first == 1801 || profile_windows[w - 1].first == 1 ? 8 + guest->count % 7 : 45 + guest->count % 17;
-    next_tick = now + armNsToTicks(interval_ms * 1000000);
-    if (!envIsSyscallHinted(0x32) || !envIsSyscallHinted(0x33)) {
-        guest->error = render->error = MAKERESULT(Module_Libnx, LibnxError_IncompatSysVer);
-        return;
-    }
-    unsigned g = guest->count, r = render->count;
-    sample_thread(guest, worker, true);
-    ngb_direct_visit_worker(sample_render_worker);
-    if (atomic_load(&current_window) != w) { guest->count = g; render->count = r; }
-}
-
-static void write_profile(const CpuProfile *profile, const char *header, const char *row)
-{
-    fprintf(boot_log, "[%s] samples=%u pause_us=%llu rc=%08x\n", header, profile->count,
-            (unsigned long long)(armTicksToNs(profile->ticks) / 1000), profile->error);
-    for (unsigned i = 0; i < profile->count; ++i) {
-        if (i % 16 == 0) fputs(row, boot_log);
-        fprintf(boot_log, " %08x/%08x", profile->samples[i].pc, profile->samples[i].lr);
-        if (i % 16 == 15 || i + 1 == profile->count) fputc('\n', boot_log);
-    }
-}
-
-static void write_callers(const CpuProfile *profile, const char *role)
-{
-    fprintf(boot_log, "[CALLERS] thread=%s clock_rc=%08x stack_limit=%u tick_hz=%llu\n",
-            role, profile->clock_error, STACK_DEPTH, (unsigned long long)armGetSystemTickFreq());
-    for (unsigned i = 0; i < profile->count; ++i) {
-        const StackSample *s = &profile->samples[i];
-        fprintf(boot_log, "[STACK] %u %u %u %llu %llu %08x", s->frame, s->worker_id, s->scope,
-                (unsigned long long)s->wall_tick, (unsigned long long)s->cpu_tick, s->pc);
-        for (unsigned j = 0; j < s->depth; ++j) fprintf(boot_log, " %08x", s->callers[j]);
-        fputc('\n', boot_log);
-    }
-}
-
-static void write_guest_samples(unsigned limit)
-{
-    if (!boot_log) return;
-    static unsigned written;
-    flockfile(boot_log);
-    for (; written < limit; ++written) {
-        unsigned i = written;
-        if (!mark_count[i] && !guest_profiles[i].count && !render_profiles[i].count && !guest_profiles[i].error && !render_profiles[i].error) continue;
-        fprintf(boot_log, "[PROFILE_WINDOW] first=%u last=%u\n", profile_windows[i].first, profile_windows[i].last);
-        write_profile(&guest_profiles[i], "CPU", "[PC]");
-        // Each digit labels the corresponding PC row entry. 0=other,
-        // 1=mesh, 2=indexed. Bit 2 identifies material setter calls.
-        fputs("[GUEST_SCOPE] ", boot_log);
-        for (unsigned j = 0; j < guest_profiles[i].count; ++j)
-            fputc('0' + guest_profiles[i].samples[j].scope, boot_log);
-        fputc('\n', boot_log);
-        write_profile(&render_profiles[i], "RENDER_CPU", "[RPC]");
-        write_callers(&guest_profiles[i], "guest");
-        write_callers(&render_profiles[i], "render");
-        if (mark_count[i] >= 2) {
-            FrameMark a = frame_marks[i][0], b = frame_marks[i][mark_count[i]-1];
-            fprintf(boot_log, "[SCHED] first=%u frames=%u switches=%llu skipped_waiters=%llu\n",
-                profile_windows[i].first, mark_count[i]-1,
-                (unsigned long long)(b.switches-a.switches), (unsigned long long)(b.skips-a.skips));
-        }
-        for (unsigned j = 1; j < mark_count[i]; ++j) {
-            FrameMark a = frame_marks[i][j-1], b = frame_marks[i][j];
-            Result rc = R_FAILED(a.rc) ? a.rc : b.rc;
-            fprintf(boot_log, "[FRAME_CPU] frame=%u wall_us=%llu guest_cpu_us=%llu rc=%08x draws=%u entries=%llu polls=%llu\n",
-                profile_windows[i].first + j - 1, (unsigned long long)(armTicksToNs(b.wall-a.wall)/1000),
-                (unsigned long long)(R_SUCCEEDED(rc) ? armTicksToNs(b.cpu-a.cpu)/1000 : 0), rc,
-                b.draws - a.draws, (unsigned long long)(b.entries - a.entries),
-                (unsigned long long)(b.polls - a.polls));
-        }
-    }
-    fflush(boot_log);
-    funlockfile(boot_log);
-}
-#endif
-
 static void poll_input(PadState *pad);
 static void input_worker(void *arg)
 {
@@ -421,12 +83,6 @@ static void poll_input(PadState *pad)
     sample_pad(pad, game && !stopped);
     unsigned action = (stopped || (!game && !ngb_movie_owns_input())) && (down & HidNpadButton_Plus) ? EXIT_GAME : 0;
     if (action) atomic_fetch_or(&commands, action);
-    if (boot_log && (down & (HidNpadButton_B | HidNpadButton_Plus))) {
-        fprintf(boot_log,"[INPUT] Plus=%d B=%d game_view=%d connected=%d stopped=%d uptime_ms=%llu\n",
-                !!(down & HidNpadButton_Plus), !!(down & HidNpadButton_B), game, padIsConnected(pad), stopped,
-                (unsigned long long)(armTicksToNs(armGetSystemTick()-launch_tick)/1000000));
-        if (boot_log) fflush(boot_log);
-    }
 }
 static void guest_worker(void *arg)
 {
@@ -437,18 +93,13 @@ static void guest_worker(void *arg)
     static const char external[]="sdmc:/switch/ngb-runtime/disc";
     struct stat st;
     const char *image="sdmc:/switch/ngb-runtime/disc/default.xbe";
-    if (boot_log) fprintf(boot_log,"[DISC] source=%s\n",external);
     if (stat(image,&st) || !S_ISREG(st.st_mode)) {
         startup_error = "Copy the extracted game to /switch/ngb-runtime/disc (default.xbe missing)";
-
         boot_status=NGB_BOOT_ERROR;
-        if (boot_log) fflush(boot_log);
     } else if (ngb_files_init_indexed(external, "sdmc:/switch/ngb-runtime/data", "sdmc:/switch/ngb-runtime/cache")) {
-
         boot_status = NGB_BOOT_ERROR;
         startup_error = "virtual disk initialization failed";
-        if (boot_log) fflush(boot_log);
-    } else boot_status = ngb_boot(image, boot_log);
+    } else boot_status = ngb_boot(image, NULL);
     atomic_store(&finished, true);
 }
 
@@ -462,53 +113,16 @@ static Result open_framebuffer(Framebuffer *surface){
     return rc;
 }
 
-static void start_diagnostics(void)
-{
-    const bool game = ngb_diagnostics_requested(NGB_RUNTIME_DIR NGB_DIAGNOSTICS_FLAG);
-    const bool boot = ngb_diagnostics_requested(NGB_RUNTIME_DIR NGB_BOOT_FLAG);
-    const bool menu = ngb_diagnostics_requested(NGB_RUNTIME_DIR NGB_MENU_PERF_FLAG);
-#ifdef NGB_GPU_PRESENT
-    /* Mesa consults these on first use, before opening its own file. */
-    unsetenv("MESA_LOG_FILE_AUTO");
-    if (boot) setenv("MESA_LOG_FILE",NGB_LOG_DIR "/nxvk-display.log",1);
-    else unsetenv("MESA_LOG_FILE");
-#endif
-    if (!game && !boot && !menu)
-        return;
-
-    mkdir(NGB_LOG_DIR, 0777);
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D) && defined(NGB_COMBAT_PERF)
-    if (game) {
-        ngb_game_diagnostics_requested = 1;
-        ngb_combat_enabled = combat_open(NGB_LOG_DIR "/" NGB_GAME_PERF_CSV) && combat_start_writer();
-    }
-#endif
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-    ngb_mission_enabled = menu;
-    mp_pc_enabled = menu && envIsSyscallHinted(0x32) && envIsSyscallHinted(0x33);
-#endif
-    if (!boot) return;
-    const char *current_log = NGB_LOG_DIR "/boot.log";
-    const char *previous_log = NGB_LOG_DIR "/boot.previous.log";
-    struct stat last;
-    if (!stat(current_log,&last) && S_ISREG(last.st_mode) && last.st_size > 0) {
-        remove(previous_log);
-        rename(current_log,previous_log);
-    }
-    boot_log = fopen(current_log, "w");
-    ngb_diagnostics_enabled = boot_log != NULL;
-#ifdef NGB_DIRECT3D
-    if (boot_log) { fprintf(boot_log, "[CONFIG] kickoff_kib=%u\n", NGB_DIRECT_KICKOFF_KIB); fflush(boot_log); }
-#endif
-}
 
 int main(int argc,char **argv)
 {
     (void)argc;(void)argv;
 #ifdef NGB_PLAYER_BUILD
+    /* Keep driver logging disabled even if the launcher supplied an override. */
+    unsetenv("MESA_LOG_FILE_AUTO");
+    unsetenv("MESA_LOG_FILE");
     setenv("MESA_SHADER_CACHE_DIR", NGB_RUNTIME_DIR "cache", 1);
 #endif
-    launch_tick=armGetSystemTick();
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
@@ -516,7 +130,6 @@ int main(int argc,char **argv)
     sample_pad(&pad, false);
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/ngb-runtime", 0777);
-    start_diagnostics();
 #ifdef NGB_PLAYER_BUILD
     prefs_load();launch_aspect=pref(7);launch_thread=pref(30);
     ngb_quick_set_game_dir("sdmc:/switch/ngb-runtime/disc");
@@ -550,8 +163,6 @@ int main(int argc,char **argv)
             core = -2;
             rc = threadCreate(&worker, guest_worker, NULL, NULL, 2*1024*1024, 0x2d, core);
         }
-        if (boot_log) fprintf(boot_log,"[THREADS] ui_core=%u guest_core=%d allowed=%llx\n",
-                ui_core, core, (unsigned long long)allowed);
         created = R_SUCCEEDED(rc);
         if (created) { rc = threadStart(&worker); started = R_SUCCEEDED(rc); }
     }
@@ -559,7 +170,6 @@ int main(int argc,char **argv)
         input_started = R_SUCCEEDED(threadStart(&input));
         if (!input_started) threadClose(&input);
     }
-    if (boot_log) { fprintf(boot_log,"[INPUT] dedicated_sampler=%d\n",input_started); fflush(boot_log); }
     unsigned displayed = 0, pulse = 0;
     u64 next_pulse = armGetSystemTick();
     bool viewing = false, exiting = false, reported = false;
@@ -604,13 +214,6 @@ int main(int argc,char **argv)
             printf("Ninja Gaiden Black\n\n%s\n\nPress + to return.\n",why);
             consoleUpdate(NULL);
         }
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-#ifdef NGB_COMBAT_PERF
-        if(ngb_combat_enabled && started && !done && !exiting)combat_sample(&worker);
-#endif
-        if(started && !done && !exiting && mp_pc_enabled)mission_pc_tick(&worker);
-        if(ngb_mission_enabled && atomic_exchange(&mp_exited,0))mission_pc_save();
-#endif
         if (atomic_exchange(&commands,0)&EXIT_GAME) exiting=true;
         if (exiting) ngb_request_stop();
         if (exiting && (!started || done)) break;
@@ -638,63 +241,26 @@ int main(int argc,char **argv)
         if (!failed && ngb_scanout_ready() && (viewing || ngb_scanout_visible())) {
             unsigned next=ngb_scanout_generation();
             if (!viewing || displayed!=next) {
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-                unsigned mid=ngb_mission_enabled?atomic_load(&mp_ui_id):0;
-                int measure_display=mid!=0;
-#ifdef NGB_COMBAT_PERF
-                int combat_display=ngb_combat_enabled && ngb_combat_active();
-                measure_display|=combat_display;
-#endif
-                uint64_t ma=measure_display?ngb_elapsed_ns():0;
-#endif
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-                uint64_t mb=ma,mc=ma;
-#endif
 #ifdef NGB_GPU_PRESENT
                 if(gpu_window){
-                    uint64_t times[3];
-                    int shown=present_screen(0,measure_display?times:NULL);
+                    int shown=present_screen(0,NULL);
                     if(shown<0){ngb_display_close();gpu_window=false;displayed=~0u;}
                     if(shown<=0){svcSleepThread(1000000);continue;}
-                    if(measure_display){
-                        mc=ngb_elapsed_ns()-times[2]*1000;
-                        mb=ma+times[0]*1000;
-                    }
                 }else
 #endif
                 {
                     u32 stride; u32 *dst=framebufferBegin(&surface,&stride);
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-                    mb=measure_display?ngb_elapsed_ns():0;
-#endif
                     ngb_scanout_blit(dst,stride/4,1280,720);
 #ifdef NGB_PLAYER_BUILD
                     game_overlay(dst,stride/4,NULL);
 #endif
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-                    mc=measure_display?ngb_elapsed_ns():0;
-#endif
                     framebufferEnd(&surface);
                 }
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-#ifdef NGB_COMBAT_PERF
-                if(combat_display){uint64_t end=ngb_elapsed_ns();uint64_t v[]={next,end/1000,(mb-ma)/1000,(mc-mb)/1000,(end-mc)/1000};ngb_combat_row('D',v,5);}
+#ifdef NGB_PLAYER_BUILD
+                if (pref(5)) ngb_scanout_displayed();
 #endif
-                if(mid)mp_display(mid,ma,mb,mc,ngb_elapsed_ns());
-#endif
-                ngb_scanout_displayed(); ngb_movie_displayed();
                 displayed=next; viewing=true; atomic_store(&game_view,true);
             }
-#ifdef NGB_DIRECT3D
-            if (boot_log && !exiting) {
-                sample_guest_thread(&worker);
-                static bool saved;
-                if (!saved && atomic_load(&completed_windows)==PROFILE_WINDOWS) {
-                    write_guest_samples(PROFILE_WINDOWS);
-                    saved=true;
-                }
-            }
-#endif
         } else if (!failed && !viewing && surface_open && armGetSystemTick()>=next_pulse) {
             show_loading(&surface,++pulse);
             next_pulse=armGetSystemTick()+armGetSystemTickFreq()/4;
@@ -708,19 +274,8 @@ int main(int argc,char **argv)
     if (input_started) { threadWaitForExit(&input); threadClose(&input); }
     ngb_request_stop();
     if (started) threadWaitForExit(&worker);
-#if defined(NGB_PLAYER_BUILD) && defined(NGB_DIRECT3D)
-    ngb_mission_dump();
-    mission_pc_save();
-#endif
     if (created) threadClose(&worker);
     if(audio_open)ngb_audio_device_close();
-#ifdef NGB_DIRECT3D
-    write_guest_samples(PROFILE_WINDOWS);
-#endif
-#ifdef NGB_COMBAT_PERF
-    combat_close();
-#endif
-    if (boot_log) fclose(boot_log);
     romfsExit();
     if (surface_open) framebufferClose(&surface);
     if (console_open) consoleExit(NULL);

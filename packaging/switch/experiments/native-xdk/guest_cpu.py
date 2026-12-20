@@ -53,11 +53,12 @@ def verify_player_calls(binary, symbol_file, intercepted):
     # symbol and size alone does not prove its branch still reaches the
     # hand-written implementation (e.g. the cutscene Start handler).
     handlers = {name for name in functions if name.startswith('ngbs_sub_')}
-    if len(handlers) != 31 or 'ngbs_sub_001DBEE0' not in handlers:
+    if len(handlers) != 30 or 'ngbs_sub_001DBEE0' not in handlers:
         raise ValueError('Incomplete settings handler list')
     for name in sorted(handlers):
         check('ngb_reg_' + name.removeprefix('ngbs_'), name)
-    check('ngb_reg_sub_00175A00', 'ngb_mission_original')
+    if 'ngb_reg_sub_00175A00' not in functions or 'ngbs_sub_00175A00' in functions:
+        raise ValueError('Expected the original mission loop without a sampling wrapper')
     for address in ('0003C3D0', '00015F10', '002E5820'):
         check('ngb_reg_sub_' + address, 'ngb_original_' + address)
 
@@ -85,7 +86,7 @@ def verify_player_calls(binary, symbol_file, intercepted):
         check('ngb_reg_sub_' + address, target, calls)
 
 
-def compile_cpu(root, output, cc, name):
+def compile_cpu(root, output, cc, name, mode=()):
     runtime = root / 'packaging/switch/runtime'
     obj = output / (name + '.o')
     # The retained guest rounds each multiply before the pairwise adds.
@@ -94,6 +95,7 @@ def compile_cpu(root, output, cc, name):
     fields = ['-DNGB_DIRECT_FIELDS'] if name in (
         'game_checks', 'game_vectors', 'game_lights', 'game_x87', 'contact_pose', 'game_channel',
     ) else []
+    fields += mode
     subprocess.run([cc, *fields, '-O3', '-ffp-contract=off', '-fno-strict-aliasing',
                     '-I', root / 'build/switch-runtime/gen', '-I', runtime, '-I', output,
                     '-c', runtime / 'direct' / (name + '.c'), '-o', obj], check=True)
@@ -125,14 +127,14 @@ def _alias_entries(output, link, cc, groups):
     return replacements
 
 
-def link_checks(root, output, link, cc):
+def link_checks(root, output, link, cc, mode=()):
     replacements = _alias_entries(output, link, cc, (
         (2, '5c0062b9c0ca515521e2ad5e6e533515bcdce507150975703fcd76cea067aeec',
          [('0003B420', 'rule', '.text.hot.'), ('0003C3D0', '0003C3D0', '.text.hot.')]),
         (26, '4fc04dbd2fa66ae00a838e315c850905f99d1f37e62ad73af4810cc027ba664f',
          [('002E4470', 'box', '.text.'), ('002E5820', '002E5820', '.text.')]),
     ))
-    link.insert(1, str(compile_cpu(root, output, cc, 'game_checks')))
+    link.insert(1, str(compile_cpu(root, output, cc, 'game_checks', mode)))
     return replacements
 
 
@@ -150,13 +152,13 @@ MOTION_ENTRIES = (
 )
 
 
-def link_vectors(root, output, link, cc):
+def link_vectors(root, output, link, cc, mode=()):
     replacements = _alias_entries(output, link, cc, (
         (unit, sha, [(addr, addr, '.text.') for addr in addresses] +
          ([('00015F10', '00015F10', '.text.')] if unit == 0 else []))
         for unit, sha, addresses in VECTOR_UNITS
     ))
-    link.insert(1, str(compile_cpu(root, output, cc, 'game_vectors')))
+    link.insert(1, str(compile_cpu(root, output, cc, 'game_vectors', mode)))
     link.extend('-Wl,--wrap=ngb_reg_sub_' + addr for addr in MOTION_ENTRIES)
     return replacements
 
@@ -177,7 +179,7 @@ def audio_source(generated):
     return '#include "game_audio.h"\n' + body + '\n'
 
 
-def link_audio(root, output, link, cc):
+def link_audio(root, output, link, cc, mode=()):
     replacements = _alias_entries(output, link, cc, (
         (31, 'd1668b37994442046cb1a1d42e4f20310f8d05cb0ee728ed478f0f94d1376cc4',
          [('00336360', 'channel', '.text.')]),
@@ -189,30 +191,30 @@ def link_audio(root, output, link, cc):
     decoder = output / 'audio_loop.c'
     decoder.write_text(audio_source(generated))
     obj = decoder.with_suffix('.o')
-    subprocess.run([cc, '-O3', '-ffp-contract=off', '-fno-strict-aliasing', '-I', generated,
+    subprocess.run([cc, *mode, '-O3', '-ffp-contract=off', '-fno-strict-aliasing', '-I', generated,
                     '-I', runtime, '-I', runtime / 'direct', '-c', decoder, '-o', obj], check=True)
-    link[1:1] = [str(obj), str(compile_cpu(root, output, cc, 'game_channel'))]
+    link[1:1] = [str(obj), str(compile_cpu(root, output, cc, 'game_channel', mode))]
     return replacements
 
 
-def link_cpu(root, output, link, cc):
+def link_cpu(root, output, link, cc, mode=()):
     # The retained archive predates the current checkpoint. Always use the
     # same source for host validation and for the Switch player.
     old, = [i for i, obj in enumerate(link) if obj.endswith('/native-regs/checkpoint.o')]
     source = root / 'packaging/switch/runtime/direct/game_checkpoint.S'
     checkpoint = output / 'checkpoint.o'
-    subprocess.run([cc, '-c', source, '-o', checkpoint], check=True)
+    subprocess.run([cc, *mode, '-c', source, '-o', checkpoint], check=True)
     link[old] = str(checkpoint)
-    replacements = link_checks(root, output, link, cc)
+    replacements = link_checks(root, output, link, cc, mode)
     link_rule_loops(output, link, cc, replacements)
-    replacements.update(link_vectors(root, output, link, cc))
-    replacements.update(link_pose(root, output, link, cc))
-    replacements.update(link_audio(root, output, link, cc))
-    link[1:1] = [str(compile_cpu(root, output, cc, 'game_lights')), '-Wl,--wrap=ngb_reg_sub_00317DC0']
-    link[1:1] = [str(compile_cpu(root, output, cc, 'game_x87')), '-Wl,--wrap=ngb_reg_sub_0037A5C5']
+    replacements.update(link_vectors(root, output, link, cc, mode))
+    replacements.update(link_pose(root, output, link, cc, mode))
+    replacements.update(link_audio(root, output, link, cc, mode))
+    link[1:1] = [str(compile_cpu(root, output, cc, 'game_lights', mode)), '-Wl,--wrap=ngb_reg_sub_00317DC0']
+    link[1:1] = [str(compile_cpu(root, output, cc, 'game_x87', mode)), '-Wl,--wrap=ngb_reg_sub_0037A5C5']
     for name, address in [('game_product', '00328232'), ('game_convert', '0036FDB8')]:
         obj = output / (name + '.o')
-        subprocess.run([cc, '-c', source.with_name(name + '.S'), '-o', obj], check=True)
+        subprocess.run([cc, *mode, '-c', source.with_name(name + '.S'), '-o', obj], check=True)
         link[1:1] = [str(obj), '-Wl,--wrap=ngb_reg_sub_' + address]
     return replacements
 
@@ -229,14 +231,23 @@ def _body(source, address, digest):
 
 
 def prepare_pose(source):
-    body = _body(source, '0013D330', 'd104fe6ed1c5efd2b7d6363c6c872a97ef77454fa5284e90de69acaaef7c03ad')
+    # Removing the three earlier indirect-call traces renumbers every
+    # local label by two. Verify the complete body before applying either hook.
+    original = 'd104fe6ed1c5efd2b7d6363c6c872a97ef77454fa5284e90de69acaaef7c03ad'
+    clean = 'cf425d80a6e0661873b6c829418cd645bd763786fe01a82ba5f8e37711f40721'
+    try:
+        body = _body(source, '0013D330', clean)
+        delta = 2
+    except ValueError:
+        body = _body(source, '0013D330', original)
+        delta = 0
     # The loop poll immediately preceding this label spills x2 at sp+56.
     # Use its slot and keep the same live helper registers. A prepared call
     # rejoins the original return-address store with the host pointer in x0.
-    start = '.L70581:\n'
+    start = f'.L{70581+delta}:\n'
     call = '\tbl\tngb_reg_sub_00140AF0\n'
     assert body.count(start) == 1 and body.count(call) == 2
-    hook = '''    str x2, [sp, 56]
+    hook = f'''    str x2, [sp, 56]
     ldr w0, [sp, 36]
     bl ngb_contact_pose
     ldr x2, [sp, 56]
@@ -244,14 +255,14 @@ def prepare_pose(source):
     b.eq .Lcontact_rejected
     b.lo .Lcontact_retained
     add x0, x26, w22, uxtw
-    b .L70692
+    b .L{70692+delta}
 .Lcontact_retained:
 '''
     updated = body.replace(start, start + hook).replace(call, call + '.Lcontact_rejected:\n', 1)
     return source.replace(body, updated)
 
 
-def link_pose(root, output, link, cc):
+def link_pose(root, output, link, cc, mode=()):
     index, = [i for i, obj in enumerate(link) if Path(obj).name == 'recomp_0009.c.o']
     source = Path(link[index])
     assembly = output / 'pose_loop.s'
@@ -259,7 +270,7 @@ def link_pose(root, output, link, cc):
     obj = assembly.with_suffix('.o')
     subprocess.run([cc, '-c', assembly, '-o', obj], check=True)
     link[index] = str(obj)
-    link.insert(1, str(compile_cpu(root, output, cc, 'contact_pose')))
+    link.insert(1, str(compile_cpu(root, output, cc, 'contact_pose', mode)))
     return {source: obj}
 
 
@@ -436,10 +447,10 @@ def triangle_steps(root, output):
     (output / 'triangle_steps.inc').write_text('\n'.join(functions) + '\n')
 
 
-def link_triangle(root, output, retained, dest, cc):
+def link_triangle(root, output, retained, dest, cc, mode=()):
     """Keep same-unit calls and the original fallback in one relocatable object."""
     triangle_steps(root, output)
-    fast = compile_cpu(root, output, cc, 'game_triangle')
+    fast = compile_cpu(root, output, cc, 'game_triangle', mode)
     original = output / 'contact_original.o'
     objcopy = str(cc).removesuffix('gcc') + 'objcopy'
     subprocess.run([objcopy, '--weaken-symbol=ngb_reg_sub_00142910', '--add-symbol',
@@ -447,7 +458,7 @@ def link_triangle(root, output, retained, dest, cc):
                     retained, original], check=True)
     subprocess.run([cc, '-nostdlib', '-r', original, fast, '-o', dest], check=True)
 
-def link_checked_blocks(root, directory, output, link, cc):
+def link_checked_blocks(root, directory, output, link, cc, mode=()):
     """Use the three specialized paths only in the checked register allocation."""
     unit = directory / 'recomp_0001.c.o'
     listing = directory / 'recomp_0001.c.gated.s'
@@ -505,4 +516,4 @@ def link_checked_blocks(root, directory, output, link, cc):
     asm.write_text(raw.replace(caller, caller.replace(single, '\tbl\tngb_box_strip\n')))
     subprocess.run([cc, '-c', asm, '-o', obj], check=True)
     idx = link.index(str(unit))
-    link[idx:idx + 1] = [str(obj), str(compile_cpu(root, output, cc, 'box_strip'))]
+    link[idx:idx + 1] = [str(obj), str(compile_cpu(root, output, cc, 'box_strip', mode))]

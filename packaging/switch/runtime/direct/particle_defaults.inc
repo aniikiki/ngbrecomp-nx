@@ -3,9 +3,11 @@
  * word of EAX and the saved guest stack. Keep these effects in call order. */
 static inline void particle_record_call(uint32_t target)
 {
+#ifndef NGB_FAULT_ONLY
     g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE - 1)] = target;
     ++g_icall_trace_idx;
     ++g_icall_count;
+#endif
     RECOMP_ICALL_OBSERVE_SITE(0x0030C332u, target);
     RECOMP_ICALL_OBSERVE(target, RECOMP_ICALL_SEEN_RESOLVED);
     RECOMP_ENTRY(target);

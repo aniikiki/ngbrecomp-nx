@@ -918,11 +918,13 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     return s + "    return o;\n}\n";
 }
 
+#ifndef NGB_FAULT_ONLY
 int IdViewMode() {
     static const int m = std::getenv("NGB_D3D_IDVIEW") ? std::atoi(std::getenv("NGB_D3D_IDVIEW")) : 0;
     return m;
 }
 bool IdView() { return IdViewMode() > 0; }
+#endif
 
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common(k.instance_factor != 0);

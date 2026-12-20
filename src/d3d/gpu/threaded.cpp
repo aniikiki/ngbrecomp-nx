@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "diagnostic_env.h"
 #include "gpu/backend.h"
 #include "native_diag.h"
 #include "gpu/headers.h"
@@ -82,10 +83,14 @@ struct PaceCounts {
     std::atomic<uint64_t> lat_us{0}, lat_max{0}, exec_us{0};
 };
 static PaceCounts g_pace;
+#ifdef NGB_FAULT_ONLY
+static constexpr bool PaceOn() { return false; }
+#else
 static bool PaceOn() {   // (read late: on Android env.txt is applied after the library is loaded)
     static const bool on = std::getenv("NV2A_PACE_LOG") != nullptr;
     return on;
 }
+#endif
 static bool OverlapPresent() {
 #ifdef NGB_DIRECT3D
     static const bool enabled = [] {
@@ -485,7 +490,9 @@ public:
         SendState(s, start + count, changes);
 #ifdef NGB_DIRECT3D
         if (before == cur_->cmds.size() && before && cur_->cmds.back().op == Op::Draw && !cur_->HasHeaderBoundary()) {
+#ifndef NGB_FAULT_ONLY
             ++same_state_pairs_;
+#endif
             Cmd& prev = cur_->cmds.back();
             // An ordinary bound vertex buffer also permits joining adjacent
             // endpoint pairs without taking a new copy of its vertices.
@@ -498,13 +505,17 @@ public:
             }
             if (prev.effect == effect && prim == 6 && prev.a == prim && indices && prev.d == 1 && prev.b == start &&
                 TryJoinStrips(s, prev, indices, count)) {
+#ifndef NGB_FAULT_ONLY
                 ++merged_strips_;
+#endif
                 return;
             }
+#ifndef NGB_FAULT_ONLY
             unsigned width = prim == 5 ? 3 : prim == 2 ? 2 : prim == 1 ? 1 : 0;
             if (width && prev.a == prim && prev.c && count && !(prev.c % width) && !(count % width) &&
                 (indices ? prev.d && start == prev.b : !prev.d && uint64_t(prev.b) + prev.c == start))
                 ++list_pairs_;
+#endif
         }
 #endif
         Cmd c{Op::Draw};
@@ -573,7 +584,7 @@ public:
         uint64_t id;
         {
             std::lock_guard lock(cap_);
-#ifdef NGB_DIRECT3D
+#if defined(NGB_DIRECT3D) && !defined(NGB_FAULT_ONLY)
             ngb_direct_draw_pairs(same_state_pairs_, list_pairs_, merged_strips_, index_hits_);
             same_state_pairs_ = list_pairs_ = merged_strips_ = index_hits_ = 0;
 #endif
@@ -774,7 +785,9 @@ private:
         auto& slot = ways[way];
         const size_t bytes = size_t(count) * 2;
         if (slot.snapshot && EqualBytes(slot.snapshot->data(), src, bytes)) {
+#ifndef NGB_FAULT_ONLY
             ++index_hits_;
+#endif
         } else {
             std::vector<uint16_t> copy(count);
             std::memcpy(copy.data(), src, bytes);
@@ -822,7 +835,7 @@ private:
             if (std::memcmp(sent + r.off, now + r.off, r.len)) return false;
             ranges &= ranges - 1;
         }
-        static const bool verify = std::getenv("NGB_NATIVE_MESH_VERIFY") != nullptr;
+        static const bool verify = ngb_diagnostic_env("NGB_NATIVE_MESH_VERIFY") != nullptr;
         if (verify) VerifyFixedRanges(sent, now, changes.changed);
         const size_t before = cur_->cmds.size();
         SendDrawHeaders(s, vertices, kind, changes.changed, verify);
@@ -1454,7 +1467,7 @@ private:
         // follow the global stream, including changes made by other kinds.
         for (auto& pending : pending_changes_) pending |= changed;
         const uint32_t fixed_changes = std::exchange(pending_changes_[size_t(kind)], 0u);
-        static const bool verify = std::getenv("NGB_NATIVE_MESH_VERIFY") != nullptr;
+        static const bool verify = ngb_diagnostic_env("NGB_NATIVE_MESH_VERIFY") != nullptr;
         if (verify) VerifyFixedRanges(sent, now, fixed_changes);
         if (!captured_inputs) SendDrawHeaders(s, vertices, kind, changed, verify);
 #else
@@ -1600,9 +1613,15 @@ private:
 #endif
         {
             std::unique_lock lock(m_);
+            auto ready = [&] { return progress() >= id || exited_; };
+#ifdef NGB_FAULT_ONLY
+            // Both progress counters and thread exit are published under
+            // this mutex and notify waiters. Only the stall reporter needs a periodic wakeup.
+            done_cv_.wait(lock, ready);
+#else
             auto since = std::chrono::steady_clock::now();
             int logged = 0;
-            while (!done_cv_.wait_for(lock, std::chrono::seconds(1), [&] { return progress() >= id || exited_; })) {
+            while (!done_cv_.wait_for(lock, std::chrono::seconds(1), ready)) {
                 int s = int(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since).count());
                 if (s >= kStallLogSeconds * (logged + 1)) {
                     logged++;
@@ -1610,6 +1629,7 @@ private:
                                  (unsigned long long)id, s, (unsigned long long)done_.load());
                 }
             }
+#endif
 #ifdef NGB_DIRECT3D
             lock.unlock();
             ngb_direct_render_event(false, false);

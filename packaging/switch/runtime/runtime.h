@@ -22,8 +22,13 @@ void ngb_checkpoint(uint32_t va);
 void ngb_poll(void);
 uint64_t ngb_elapsed_ns(void);
 void ngb_graphics_wait_until(uint64_t nanoseconds);
+#ifdef NGB_FAULT_ONLY
+#define ngb_kernel_log(...) ((void)0)
+#define ngb_kernel_logf(...) ((void)0)
+#else
 void ngb_kernel_log(const char *message);
 void ngb_kernel_logf(const char *format, ...) __attribute__((format(printf, 1, 2)));
+#endif
 /* Avoid preparing arguments or formatting a message for a disabled boot log. */
 #define NGB_BOOT_LOGF(...) do { if (NGB_DIAG) ngb_kernel_logf(__VA_ARGS__); } while (0)
 void ngb_scene_log_begin(void);

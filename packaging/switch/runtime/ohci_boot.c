@@ -470,7 +470,7 @@ static unsigned interrupt_stage(uint32_t ed, uint32_t *td)
         uint8_t report[20];
         moved = usb_gamepad_report(0, report, sizeof(report));
         if (moved > length) moved = length;
-        if (moved >= 3 && (report[2]&16) && !start_reported) {
+        if (NGB_DIAG && moved >= 3 && (report[2]&16) && !start_reported) {
             ngb_kernel_log("First Start report delivered");
             start_reported = true;
         }
@@ -601,13 +601,13 @@ void ngb_ohci_reset(void)
     start_reported=false;
     atomic_store(&menu_input,false);
     atomic_store(&menu_edges,0);
-    atomic_store(&direction_ns,0);
+    if (NGB_DIAG) atomic_store(&direction_ns,0);
     menu_dpad=menu_flips=timing_reports=menu_entry_frames=0;
     menu_entry_ns=0;
     last_cursor=UINT32_MAX;
     menu_drawn=false;
     change_ns=0;
-    atomic_store(&warning_press_ns,0);
+    if (NGB_DIAG) atomic_store(&warning_press_ns,0);
     warning_armed = warning_done = replay_start = false;
     replay_frames = 0;
     atomic_store(&start_edge, false);

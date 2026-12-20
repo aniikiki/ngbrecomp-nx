@@ -39,7 +39,7 @@ void ngb_pcm_render(int16_t *dst,unsigned n){
 }
 #ifdef __SWITCH__
 #include <switch.h>
-#include "diagnostics_flag.h"
+#include "error_log.h"
 static _Alignas(4096) int16_t speakers[3][2048];
 static AudioOutBuffer device_buffers[3];
 static Thread device_worker;

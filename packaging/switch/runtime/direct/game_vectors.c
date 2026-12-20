@@ -446,7 +446,7 @@ static inline bool transform_three_points(void) {
             fallback(); \
             return; \
         } \
-        ngb_reg_current_va = ngb_reg_recent[ngb_reg_entries++ & 31] = 0x##address; \
+        NGB_RECORD_ENTRY(0x##address); \
         ngb_guest_polls += count; \
         rx_sp += 4; \
     }
@@ -594,10 +594,12 @@ static inline bool blend_pose(void) {
     rx_a=rx_c=save;
     rx_d=word(stack+256+36);
     rx_sp+=4;
+#ifndef NGB_FAULT_ONLY
     static const uint32_t sequence[]={0x304820,0x328232,0x304fd0,0x3041d0,0x303f90,0x305950};
     for(unsigned i=0;i<6;i++) ngb_reg_recent[(ngb_reg_entries+i)&31]=sequence[i];
     ngb_reg_current_va=0x305950;
     ngb_reg_entries+=6;
+#endif
     ngb_guest_polls+=11;
     return true;
 }

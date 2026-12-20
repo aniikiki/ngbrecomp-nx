@@ -343,11 +343,13 @@ void pgraph_gl_determine_gpu_properties(void)
                                      &pgraph_gl_gpu_properties);
     g_free(pixels);
 
+#ifndef NGB_FAULT_ONLY
     fprintf(stderr, "GL geometry shader winding: %d, %d, %d, %d\n",
             pgraph_gl_gpu_properties.geom_shader_winding.tri,
             pgraph_gl_gpu_properties.geom_shader_winding.tri_strip0,
             pgraph_gl_gpu_properties.geom_shader_winding.tri_strip1,
             pgraph_gl_gpu_properties.geom_shader_winding.tri_fan);
+#endif
 }
 
 GPUProperties *pgraph_gl_get_gpu_properties(void)

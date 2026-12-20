@@ -731,6 +731,7 @@ void ngb_quick_tick(void)
         ngb_quick_close();
         pause_menu(0);
     }
+#ifndef NGB_FAULT_ONLY
     static int probe = -1;
     if (probe < 0)
         probe = getenv("NGB_QUICK_PROBE") != NULL;
@@ -752,6 +753,7 @@ void ngb_quick_tick(void)
             frames = 0;
         }
     }
+#endif
 }
 /* The original pause check follows, kept in the generated code's style.
  * Its only change is the name, so Black retains every can-pause check. */

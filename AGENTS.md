@@ -119,11 +119,9 @@ Driving and watching a headless run:
 
 - Commit the exact source for every numbered Switch build locally before distributing the NRO or
   starting the next version. Include the version number in the commit message.
-- The Switch player checks three independent empty files in `/switch/ngb-runtime/` at startup.
-  `diagnostics.flag` enables the game performance and material recorders.
-  `boot.flag` enables the boot and nxvk logs. `menu-perf.flag` enables the Missions menu
-  timing and thread samples. Gate sampling and diagnostic file I/O on the owning flag.
-  Write `logs/error.log` on errors in every mode. Keep normal shader cache loading and saving active.
+- Keep performance recording, flag checks, timing probes and call histories out of the Switch
+  player. Preserve the existing error path (`logs/error.log`) and the platform exception handler.
+  Keep normal shader cache loading and saving active. Use the isolated host replay for profiling.
 - Match the surrounding code: comments say why, in plain sentences; names and idioms as nearby.
 - A behaviour change gets checked in a headless run — measured (positions, timings, logs), not
   assumed — at the aspect ratios it touches (4:3, 16:9, 16:10, 21:9, 32:9).

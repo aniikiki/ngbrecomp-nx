@@ -200,7 +200,7 @@ static void start_voice(uint32_t arg)
         uint32_t *count = &v[NV_PAVS_VOICE_CUR_ECNT / 4];
         *count = (*count & ~(0xffffu << (16 * i))) | (ticks << (16 * i));
     }
-    if (!reported_voice) {
+    if (NGB_DIAG && !reported_voice) {
         ngb_kernel_log("APU voice activated in guest RAM");
         reported_voice = 1;
     }

@@ -8,11 +8,17 @@
 .type __wrap_ngb_reg_sub_00328232, %function
 __wrap_ngb_reg_sub_00328232:
     cbz x26, 9f
+#ifdef NGB_FAULT_ONLY
+    ldur x8, [x28, #-184]
+#else
     ldp x7, x8, [x28, #-192]
+#endif
     ldp w9, w13, [x28, #-176]
+#ifndef NGB_FAULT_ONLY
     add x14, x7, #1
     cmp x14, #48
     b.ls 9f
+#endif
     add x8, x8, #1
     tst x8, x9
     ccmp w13, #0, #0, ne
@@ -68,6 +74,9 @@ __wrap_ngb_reg_sub_00328232:
     mov w9, #0x7f800000
     cmp w0, w9
     b.hs 9f
+#ifdef NGB_FAULT_ONLY
+    stur x8, [x28, #-184]
+#else
     and x7, x7, #31
     mov w0, #0x8232
     movk w0, #0x32, lsl #16
@@ -75,6 +84,7 @@ __wrap_ngb_reg_sub_00328232:
     stp x14, x8, [x28, #-192]
     stur w0, [x28, #-168]
     str w0, [x9, x7, lsl #2]
+#endif
     add x0, x28, #120
     stp q27, q31, [x0]
     ldr w20, [x1]

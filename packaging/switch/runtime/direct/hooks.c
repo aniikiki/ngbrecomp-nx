@@ -62,10 +62,10 @@ static struct {
 
 /* Publish a single tag so a suspended guest PC and its scope refer to
  * the same instant. The sampler reads it before resuming the worker. */
+#ifndef NGB_FAULT_ONLY
 static atomic_uint sample_scope;
 uint64_t ngb_material_hits[MaterialCount];
 uint64_t ngb_native_material_meshes;
-
 static void publish_scope(void)
 {
     unsigned base = index_time.index_depth ? 2u : (index_time.mesh_depth != 0);
@@ -174,15 +174,18 @@ void ngb_direct_index_report(void)
     ngb_kernel_log(line);
 }
 
+#endif
 int ngb_direct_index_capture_ready(uint32_t stack);
 int ngb_direct_compact_indices(uint32_t stack, uint32_t count);
 
+#ifndef NGB_FAULT_ONLY
 void ngb_direct_index_reference_done(uint64_t start)
 {
     index_time.control_ns += ngb_elapsed_ns() - start;
     ++index_time.controls;
 }
 
+#endif
 int ngb_direct_try_indexed(uint64_t *reference_start)
 {
     /* HLE has already captured this strip. Only take the path where SetStateVB
@@ -237,6 +240,9 @@ int ngb_direct_try_indexed(uint64_t *reference_start)
     return 1;
 }
 
+#ifdef NGB_FAULT_ONLY
+#define track_draw_call(...) ((void)0)
+#else
 static void track_draw_call(int fn, int entering)
 {
     if (!NGB_DIAG) return;
@@ -250,6 +256,7 @@ static void track_draw_call(int fn, int entering)
     publish_scope();
 }
 
+#endif
 int d3d_hook(int fn)
 {
     if (fn == D3DF_Direct3D_CreateDevice) {
@@ -317,7 +324,7 @@ void d3d_after(int fn)
     const uint32_t regs[] = {eax, ecx, edx, ebx, esp, g_ebp, esi, edi};
     d3d_hle_after(fn, regs);
     track_draw_call(fn, 0);
-    if (fn == D3DF_Direct3D_CreateDevice) {
+    if (NGB_DIAG && fn == D3DF_Direct3D_CreateDevice) {
         char line[120];
         snprintf(line, sizeof(line), "3D scene Direct3D command buffer=%u KiB kick-off=%u KiB",
                  MEM32(0x3D958C) / 1024, MEM32(0x3D9588) / 1024);

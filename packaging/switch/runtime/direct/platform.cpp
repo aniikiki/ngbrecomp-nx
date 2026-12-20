@@ -15,7 +15,6 @@
 extern "C" {
 #include "contiguous.h"
 #include "quick_select.h"
-void ngb_kernel_log(const char*);
 [[noreturn]] void ngb_stop(const char*, uint32_t);
 }
 
@@ -68,6 +67,7 @@ uint32_t xbox_HeapAlloc(uint32_t bytes, uint32_t alignment)
 }
 }
 
+#ifndef NGB_FAULT_ONLY
 namespace {
 struct {
     std::atomic<uint64_t> geometry_bytes, reused_bytes, gpu_ns, gpu_buffers, gpu_query_failures;
@@ -80,8 +80,11 @@ struct {
 static std::mutex timing_mutex;
 static uint64_t render_ns, wait_ns, overlap_ns, edge_ns;
 static bool rendering, waiting;
+#endif
 static thread_local bool render_thread;
+#ifndef NGB_FAULT_ONLY
 static std::atomic<int> render_core{-1};
+#endif
 extern "C" void ngb_direct_check_stop(const char* reason, uint32_t detail) {
     if (render_thread) {
         DirectRenderError e{};
@@ -90,6 +93,7 @@ extern "C" void ngb_direct_check_stop(const char* reason, uint32_t detail) {
         throw e;
     }
 }
+#ifndef NGB_FAULT_ONLY
 #ifdef __SWITCH__
 static std::mutex worker_mutex;
 static Thread* sample_worker;
@@ -102,17 +106,21 @@ extern "C" void ngb_direct_forget_worker(void) {
     sample_worker = nullptr;
 }
 #endif
+#endif
 extern "C" void ngb_direct_render_core(void) {
     render_thread = true;
 #ifdef __SWITCH__
     u64 allowed = 0;
     if (R_SUCCEEDED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) && (allowed & 4))
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 4);
+#ifndef NGB_FAULT_ONLY
     render_core = svcGetCurrentProcessorNumber();
     std::lock_guard lock(worker_mutex);
     sample_worker = threadGetSelf();
 #endif
+#endif
 }
+#ifndef NGB_FAULT_ONLY
 // Elapsed render work outside an explicit guest wait. Includes driver waits
 // and scheduling on both cores, so this is wall-time overlap, not CPU time.
 extern "C" void ngb_direct_render_event(int renderer, int active) {
@@ -224,6 +232,7 @@ extern "C" void ngb_direct_stats(void)
     ngb_kernel_log(line);
 }
 
+#endif
 #include "display_device.h"
 #ifdef NGB_GPU_PRESENT
 #include "presenter.inc"

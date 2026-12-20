@@ -11,8 +11,10 @@ static struct {
     uint32_t dma3d[11], dma_copy, dma_surface[2], blit_context[7], blit_operation;
     uint32_t constants[NV2A_VERTEXSHADER_CONSTANTS][4];
     uint32_t edge_flag, compress_depth, primitive, inline_words[128], inline_count;
+#ifndef NGB_FAULT_ONLY
     unsigned movie_frames, movie_changes;
     uint32_t movie_hash;
+#endif
     uint32_t methods[0x2000/4], program[136][4], program_load;
 } state;
 
@@ -152,6 +154,7 @@ void ngb_pgraph_method(uint32_t *r, uint32_t cls, uint32_t m, uint32_t v)
             if (v || !state.primitive) ngb_stop("unsupported primitive",v);
             if (MP_ACTIVE) {
                 uint64_t t=ngb_elapsed_ns();
+                (void)t;
                 draw_strip();
                 MP_ADD(MP_STRIP,ngb_elapsed_ns()-t,0);
             } else draw_strip();

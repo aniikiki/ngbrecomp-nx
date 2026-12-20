@@ -74,6 +74,7 @@ static void set_fixed_function_vsh_state(PGRAPHState *pg,
         }
     }
 
+#ifndef NGB_FAULT_ONLY
     if (getenv("NGB_NV2A_LIGHTLOG")) {                  /* TEMP: the lighting state, as it changes */
         static uint32_t last[64];
         uint32_t now[64] = { 0 };
@@ -97,6 +98,7 @@ static void set_fixed_function_vsh_state(PGRAPHState *pg,
                             f[10 + i * 6], f[11 + i * 6], f[12 + i * 6], f[13 + i * 6], f[14 + i * 6], f[15 + i * 6]);
         }
     }
+#endif
     if (pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3) & NV_PGRAPH_CONTROL_3_FOGENABLE) {
         state->foggen = (enum VshFoggen)GET_MASK(
             pgraph_reg_r(pg, NV_PGRAPH_CSV0_D), NV_PGRAPH_CSV0_D_FOGGENMODE);
@@ -173,6 +175,7 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
                                       NV_PGRAPH_CONTROL_3_FOG_MODE);
     }
 
+#ifndef NGB_FAULT_ONLY
     if (getenv("NGB_NV2A_FOGLOG")) {                    /* TEMP: the fog state, as it changes */
         static uint32_t last[5];
         uint32_t now[5] = { pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3), pgraph_reg_r(pg, NV_PGRAPH_CSV0_D),
@@ -187,6 +190,7 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
                     GET_MASK(now[1], NV_PGRAPH_CSV0_D_FOGGENMODE), p0, p1, now[4], fp[0], fp[1], fp[2], fp[3]);
         }
     }
+#endif
     vsh->is_fixed_function = fixed_function;
     if (fixed_function) {
         set_fixed_function_vsh_state(pg, &vsh->fixed_function);

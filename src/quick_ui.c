@@ -40,7 +40,12 @@ static uint32_t s_repeat;
 static char s_game_dir[4096];
 static char s_message[64];
 static uint64_t s_message_until;
+#ifdef NGB_FAULT_ONLY
+#define QUICK_CAPTURE_CHANGED() ((void)0)
+#else
 static unsigned s_revision;
+#define QUICK_CAPTURE_CHANGED() (++s_revision)
+#endif
 
 void ngb_quick_set_game_dir(const char *path) { snprintf(s_game_dir, sizeof s_game_dir, "%s", path); }
 
@@ -217,7 +222,7 @@ void ngb_quick_open(const NgbQuickMenu *menu)
     s_confirm_ready = 0;
     s_repeat = 0;
     s_message[0] = 0;
-    s_revision++;
+    QUICK_CAPTURE_CHANGED();
     s_open = 1;
     s_block = 1;
     for (int c = 0; c < NGB_QUICK_CATEGORIES; c++) {   /* each category on the card it was left on */
@@ -278,7 +283,7 @@ void ngb_quick_refresh(const NgbQuickMenu *menu)
         s_repeat = 0;
         s_command = 0;
         s_confirm_ready = !(s_held & (Q_CONFIRM | Q_CANCEL));
-        s_revision++;
+        QUICK_CAPTURE_CHANGED();
         fprintf(stderr, "[QUICK] action ready=%d\n", menu->ready);
     }
     for (int c = 0; s_open && c < NGB_QUICK_CATEGORIES; c++)
@@ -298,7 +303,7 @@ void ngb_quick_refresh(const NgbQuickMenu *menu)
             for (int i = 0; i < old->count; i++)
                 if (old->entries[i].id == selected)
                     old->index = i;
-            s_revision++;
+            QUICK_CAPTURE_CHANGED();
         }
     }
     SDL_AtomicUnlock(&s_lock);
@@ -765,7 +770,7 @@ int ngb_quick_layer(uint32_t *pixels)
             s_menu.category = next;
             view = &s_menu.views[s_menu.category - 1];
             s_navigation++;
-            s_revision++;
+            QUICK_CAPTURE_CHANGED();
             s_message[0] = 0;
             fprintf(stderr, "[QUICK] category=%d\n", s_menu.category);
         }
@@ -782,7 +787,7 @@ int ngb_quick_layer(uint32_t *pixels)
                 s_remember[view->category - 1] = view->entries[view->index].id;
                 s_remember_eq[view->category - 1] = view->equipped;
                 s_navigation++;
-                s_revision++;
+                QUICK_CAPTURE_CHANGED();
                 s_message[0] = 0;
                 fprintf(stderr, "[QUICK] selected category=%d item=%04X\n", view->category,
                         view->entries[view->index].id);
@@ -817,7 +822,7 @@ int ngb_quick_layer(uint32_t *pixels)
         {
             snprintf(s_message, sizeof s_message, "Already full");
             s_message_until = now + 1400;
-            s_revision++;
+            QUICK_CAPTURE_CHANGED();
         }
     }
     NgbQuickView v = *view;
@@ -833,7 +838,9 @@ int ngb_quick_layer(uint32_t *pixels)
     snprintf(message, sizeof message, "%s", s_message);
     uint64_t message_until = s_message_until;
     int open = s_open;
+#ifndef NGB_FAULT_ONLY
     unsigned revision = s_revision;
+#endif
     SDL_AtomicUnlock(&s_lock);
     if (!open)
         return 0;
@@ -885,6 +892,7 @@ int ngb_quick_layer(uint32_t *pixels)
     }
     if (ready && message[0] && now < message_until)
         text_at(message, 34, 292, 11, 0xFFAD90);
+#ifndef NGB_FAULT_ONLY
     /* Explicit test capture: only in a scratch directory chosen by the caller. */
     static unsigned captured;
     const char *capture = getenv("NGB_QUICK_CAPTURE");
@@ -905,5 +913,6 @@ int ngb_quick_layer(uint32_t *pixels)
             fclose(f);
         }
     }
+#endif
     return open;
 }

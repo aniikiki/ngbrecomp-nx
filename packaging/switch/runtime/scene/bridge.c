@@ -160,7 +160,7 @@ bool memory_region_test_and_clear_dirty(MemoryRegion *mr, hwaddr address, hwaddr
         return false; /* CPU access sets upload_pending on the overlapping surface. */
     }
     if (address < XBOX_CONTIG_ALLOC_BASE) {
-        if (client == DIRTY_MEMORY_NV2A) vertex_upload_bytes += bytes;
+        if (NGB_DIAG && client == DIRTY_MEMORY_NV2A) vertex_upload_bytes += bytes;
         return true;
     }
     uint8_t *pages = client == DIRTY_MEMORY_NV2A ? ngb_vertex_dirty : ngb_texture_dirty;
@@ -168,7 +168,7 @@ bool memory_region_test_and_clear_dirty(MemoryRegion *mr, hwaddr address, hwaddr
     size_t count = ((address + bytes - 1) >> PAGE_SHIFT) - first + 1;
     if (!memchr(pages + first, 1, count)) return false;
     memset(pages + first, 0, count);
-    if (client == DIRTY_MEMORY_NV2A) vertex_upload_bytes += bytes;
+    if (NGB_DIAG && client == DIRTY_MEMORY_NV2A) vertex_upload_bytes += bytes;
     return true;
 }
 
@@ -246,7 +246,7 @@ unsigned ngb_scene_submit_state(uint32_t method, uint32_t *words, unsigned count
 {
     int consumed = pgraph_method(device, 0, method, words[0], words, count, 1, true);
     if (consumed < 1 || (unsigned)consumed > count) ngb_stop("invalid state packet", method);
-    batch_words += consumed;
+    if (NGB_DIAG) batch_words += consumed;
     return consumed;
 }
 
@@ -278,16 +278,17 @@ static void record_flip(void)
           hp,maxhp,ngb_scanout_display_count(),work.transfers,work.file_bytes,work.file_ns/1000,ngb_fast_ram);
     }
 #endif
+#ifdef NGB_FAULT_ONLY
+    return;
+#else
     if (!NGB_DIAG) { scene_flips += 1; return; }
+#endif
     uint64_t now = ngb_elapsed_ns();
     collect_draw_timers();
     intervals[scene_flips-window_flip] = now - previous_flip;
     ++scene_flips;
 #ifdef NGB_DIRECT3D
     ngb_direct_timing_flip(scene_flips);
-#endif
-#if defined(NGB_DIRECT3D) && defined(__SWITCH__)
-    ngb_profile_next_frame(scene_flips + 1, draws);
 #endif
     if (now - previous_flip > 16666667) ++late_frames;
     previous_flip = now;
@@ -374,9 +375,12 @@ static void activate_scene(void)
 #ifdef NGB_DIRECT3D
     presenter_phase = MENU_NORMAL;
     ngb_contiguous_map_guest_banks(1);
+#ifndef NGB_FAULT_ONLY
     ngb_direct_reset_stats();
+#endif
 #ifdef __SWITCH__
-    ngb_profile_next_frame(1, draws);
+    extern void ngb_frontend_menu_controls(void);
+    ngb_frontend_menu_controls();
 #endif
     ngb_kernel_log("3D scene Direct3D Vulkan renderer active");
 #endif
@@ -390,7 +394,7 @@ void ngb_scene_native_start(void)
 
 void ngb_scene_native_present(unsigned submitted_draws)
 {
-    draws += submitted_draws;
+    if (NGB_DIAG) draws += submitted_draws;
     record_flip();
 }
 #endif
@@ -466,7 +470,7 @@ int ngb_scene_method(uint32_t *regs, uint32_t method, uint32_t value, uint32_t c
     }
 #ifdef NGB_DIRECT3D
     if (ngb_scene_active) {
-        if (method == NV097_SET_BEGIN_END && !value) ++draws;
+        if (NGB_DIAG && method == NV097_SET_BEGIN_END && !value) ++draws;
         // The XDK also uses the two clear values as a callback address
         // and argument for its NO_OPERATION interrupt handler.
         if (method == NV097_SET_ZSTENCIL_CLEAR_VALUE) regs[NV_PGRAPH_ZSTENCILCLEARVALUE / 4] = value;
@@ -474,7 +478,7 @@ int ngb_scene_method(uint32_t *regs, uint32_t method, uint32_t value, uint32_t c
         return !(method >= NV097_SET_CONTEXT_DMA_NOTIFIES && method <= NV097_SET_CONTEXT_DMA_REPORT && method != 0x18c);
     }
 #endif
-    if (ngb_scene_active && method == NV097_SET_BEGIN_END) {
+    if (NGB_DIAG && ngb_scene_active && method == NV097_SET_BEGIN_END) {
         bool sample = !value && draws % 61 == 0 && draw_timer.starts[0] && draw_timer.pending < TIMER_SLOTS;
         if (sample) {
             unsigned slot = (draw_timer.head + draw_timer.pending) % TIMER_SLOTS;
@@ -499,7 +503,7 @@ int ngb_scene_method(uint32_t *regs, uint32_t method, uint32_t value, uint32_t c
     if (method == NV097_SET_ZSTENCIL_CLEAR_VALUE) regs[NV_PGRAPH_ZSTENCILCLEARVALUE / 4] = value;
     if (method >= NV097_SET_CONTEXT_DMA_NOTIFIES && method <= NV097_SET_CONTEXT_DMA_REPORT && method != 0x18c)
         return 0; /* The bootstrap also owns the DMA descriptor for semaphore release. */
-    if (ngb_scene_active && method == NV097_SET_BEGIN_END && !value && ++draws == 100)
+    if (NGB_DIAG && ngb_scene_active && method == NV097_SET_BEGIN_END && !value && ++draws == 100)
         ngb_kernel_log("3D scene completed 100 draws");
     return ngb_scene_active;
 }

@@ -4,8 +4,13 @@
 /* These kernels run while the title builds the ordered list, before a draw
  * reaches the renderer. The unmodified instruction stream handles other memory
  * mappings and any point where a guest worker or interrupt can run. */
+#ifndef NGB_FAULT_ONLY
 extern __attribute__((visibility("hidden"))) uint64_t ngb_reg_entries;
 extern __attribute__((visibility("hidden"))) uint32_t ngb_reg_recent[32], ngb_reg_current_va;
+#define PARTICLE_HISTORY_ROOM(n) (ngb_reg_entries >= 48 && ngb_reg_entries <= UINT64_MAX - (n))
+#else
+#define PARTICLE_HISTORY_ROOM(n) 1
+#endif
 
 static inline int particle_image(uint32_t address, unsigned bytes)
 {
@@ -36,7 +41,7 @@ static inline int particle_quiet_polls(unsigned count)
 
 static inline int particle_three_calls_ready(void)
 {
-    return particle_quiet_polls(3) && ngb_reg_entries >= 48 && ngb_reg_entries <= UINT64_MAX - 3;
+    return particle_quiet_polls(3) && PARTICLE_HISTORY_ROOM(3);
 }
 
 /* A live particle checks its owner every tick. An actor with no parent has
@@ -51,7 +56,7 @@ static inline int particle_unlinked_owner(void)
     unsigned flags = ngb_fast_ram[0x8b3eb8 + index];
     unsigned result = flags & 1, polls = result ? 4 : 5;
     if ((flags & 0x12) == 2 || !particle_quiet_polls(polls) ||
-        ngb_reg_entries < 48 || ngb_reg_entries > UINT64_MAX - 2) return 0;
+        !PARTICLE_HISTORY_ROOM(2)) return 0;
     unsigned char *stack = particle_span(esp - 36, 36);
     if (!stack) return 0;
 
@@ -62,21 +67,25 @@ static inline int particle_unlinked_owner(void)
     edx = flags & 0x10;
     eax = result;
     esp += 4;
+#ifndef NGB_FAULT_ONLY
     uint64_t entry = ngb_reg_entries;
     ngb_reg_recent[entry & 31] = 0x001bdd10;
     ngb_reg_recent[(entry + 1) & 31] = ngb_reg_current_va = 0x001bd9b0;
     ngb_reg_entries = entry + 2;
+#endif
     ngb_guest_polls += polls;
     return 1;
 }
 
 static inline void particle_finish_calls(uint32_t first, uint32_t second, uint32_t last)
 {
+#ifndef NGB_FAULT_ONLY
     uint64_t entry = ngb_reg_entries;
     ngb_reg_recent[entry & 31] = first;
     ngb_reg_recent[(entry + 1) & 31] = second;
     ngb_reg_recent[(entry + 2) & 31] = ngb_reg_current_va = last;
     ngb_reg_entries = entry + 3;
+#endif
     ngb_guest_polls += 3;
 }
 
@@ -238,8 +247,7 @@ static inline const uint32_t *particle_asset_words(uint32_t address, unsigned by
  * both transforms to calculate the very same floating-point depth key. */
 static inline int particle_model_packet(void)
 {
-    if (g_df || !ngb_fast_ram || !particle_quiet_polls(4) || ngb_reg_entries < 48 ||
-        ngb_reg_entries > UINT64_MAX - 3 || esp < NGB_VM_BEGIN + 128 ||
+    if (g_df || !ngb_fast_ram || !particle_quiet_polls(4) || !PARTICLE_HISTORY_ROOM(3) || esp < NGB_VM_BEGIN + 128 ||
         esp > NGB_RAM_BYTES - 24 || (esp & 3) || (int32_t)MEM32(0xd21e48) > 1) return 0;
     uint32_t bottom = ((esp - 48) & ~15u) - 64;
     unsigned char *frame = particle_span(bottom, esp + 24 - bottom);
@@ -330,8 +338,7 @@ static inline void particle_model_packet_return(void)
  * storage together. The colour program can then fill that exact memory. */
 static inline int particle_line_packet(void)
 {
-    if (!ngb_fast_ram || !particle_quiet_polls(2) || ngb_reg_entries < 48 ||
-        ngb_reg_entries == UINT64_MAX || (esp & 3) || esp < NGB_VM_BEGIN + 4 ||
+    if (!ngb_fast_ram || !particle_quiet_polls(2) || !PARTICLE_HISTORY_ROOM(1) || (esp & 3) || esp < NGB_VM_BEGIN + 4 ||
         !esi || esi > 16) return 0;
     uint32_t *spill = (uint32_t *)particle_span(esp - 4, 4);
     uint32_t slot = MEM32(0x9ac484), words = MEM32(0x9ac488);
@@ -344,7 +351,9 @@ static inline int particle_line_packet(void)
     MEM16(item + 14) = MEM16(item + 16) = (uint16_t)esi;
     MEM32(0x9ac484) = slot + 1;
     eax = item; esp += 4;
+#ifndef NGB_FAULT_ONLY
     ngb_reg_recent[ngb_reg_entries++ & 31] = ngb_reg_current_va = 0x003180d0;
+#endif
     ngb_guest_polls += 2;
     return 1;
 }
@@ -363,8 +372,7 @@ static inline int particle_segment_vertices(uint32_t bp)
 {
     if (!particle_image(edi, 0x231) || !particle_image(ebx, 4) ||
         esp < NGB_VM_BEGIN + 64 || esp > NGB_RAM_BYTES - 0x2c ||
-        (esp & 3) || !particle_quiet_polls(8) || ngb_reg_entries < 48 ||
-        ngb_reg_entries > UINT64_MAX - 2 || MEM16(edi + 0x21e) != 2) return 0;
+        (esp & 3) || !particle_quiet_polls(8) || !PARTICLE_HISTORY_ROOM(2) || MEM16(edi + 0x21e) != 2) return 0;
     unsigned style = MEM8(edi + 0x230);
     if (style == 0x62 || style == 0x0f || style == 0x1d || style == 0xa7 || style == 0x24) return 0;
     uint32_t scratch = (esp - 8 - 32) & ~15u;
@@ -418,8 +426,10 @@ static inline int particle_segment_vertices(uint32_t bp)
     memcpy(ngb_fast_ram + esp + 0x1c, cursor, sizeof cursor);
     eax = 32; ecx = edx = 2;
     g_ebp = g_seh_ebp = esp - 8;
+#ifndef NGB_FAULT_ONLY
     for (unsigned i = 0; i < 2; ++i) ngb_reg_recent[ngb_reg_entries++ & 31] = 0x0036fdb8;
     ngb_reg_current_va = 0x0036fdb8;
+#endif
     ngb_guest_polls += polls;
     return 1;
 }

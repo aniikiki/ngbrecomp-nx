@@ -37,7 +37,7 @@ def mesh_asset_hooks(source):
                    anchor.replace('\tadrp', '\tmov w0,w25\n\tbl ngb_d3d_mesh_archive_released\n\tadrp'))
 
 
-def build(root, out):
+def build(root, out, *, player=False):
     opening = root / 'packaging/switch/experiments/opening'
     path = opening / 'partition-pgo.py'
     source = path.read_text()
@@ -66,7 +66,7 @@ def build(root, out):
     compiler = '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc'
     submitted = out / (name + '.contact.o')
     subprocess.run([compiler, '-c', assembly, '-o', submitted], check=True)
-    link_triangle(root, out, submitted, out / reference.name, compiler)
+    link_triangle(root, out, submitted, out / reference.name, compiler, ['-DNGB_FAULT_ONLY'] if player else [])
     (out / 'contact-guest.json').write_text(json.dumps({
         'baseline_sha256': digest(reference), 'candidate_sha256': digest(out / reference.name),
         'contact_entry': '00140AF0', 'triangle_entry': '00142910',

@@ -158,12 +158,16 @@ static void scroll_given(uint16_t item, int change);
 void sub_00154300(void)
 {
     uint16_t item = (uint16_t)eax;
+#ifndef NGB_FAULT_ONLY
     if (ENV_ONCE("NGB_ITEM_LOG"))                     /* NGB_ITEM_LOG=1: every change of an item's count */
         fprintf(stderr, "[ITEM] %03X %+d\n", (unsigned)item, (int)ebx);
+#endif
     if ((s_cheat[4] || s_cheat[5]) && (int32_t)ebx < 0 && item_kept(item)) {
         uint32_t keep = ebx;
+#ifndef NGB_FAULT_ONLY
         if (getenv("NGB_CHEAT_LOG"))
             fprintf(stderr, "[CHEAT] item %03X kept (%d)\n", (unsigned)item, (int)ebx);
+#endif
         ebx = 0;
         item_count_change();
         ebx = keep;
@@ -416,8 +420,10 @@ void sub_001E1680(void)
     if (MEM8(0xD7D2B0) && MEM16(0xD7D2B2) == MEM16(target + 0x2774) && MEM16(0xD7D2B6) == after)   /* its health bar */
         MEM16(0xD7D2B6) = 0;
     SET_LO8(eax, 1);
+#ifndef NGB_FAULT_ONLY
     if (getenv("NGB_CHEAT_LOG"))
         fprintf(stderr, "[CHEAT] one hit: block %u %u -> 0\n", (unsigned)MEM8(target + 0x27F0), (unsigned)before);
+#endif
 }
 
 /* The game's sub_001E1680 (generated, src/manual_functions.json) */
@@ -869,8 +875,10 @@ static void scarab_tick(void)
     MEM16(slot) = 0x59;
     MEM8(slot + 2) = (uint8_t)want;
     cheat_wrote();
+#ifndef NGB_FAULT_ONLY
     if (getenv("NGB_CHEAT_LOG"))
         fprintf(stderr, "[CHEAT] golden scarabs: %u held (%u brought)\n", want, brought);
+#endif
 }
 
 /* All Weapons: every melee and projectile weapon Black gives, at its highest level, put in the inventory
@@ -1002,11 +1010,15 @@ static int equipped(uint16_t item)
     return MEM16(p) == item || MEM16(p + 2) == item;
 }
 
+#ifdef NGB_FAULT_ONLY
+#define weapons_log(...) ((void)0)
+#else
 static void weapons_log(const char *what, uint16_t item, unsigned count)
 {
     if (getenv("NGB_CHEAT_LOG"))
         fprintf(stderr, "[CHEAT] all weapons: %s %03X x%u\n", what, item, count);
 }
+#endif
 
 /* A change the game made to an item's count (eax, ebx of sub_00154300): the player's own, kept with
  * what they had. A pickup is theirs; a weapon taken away (the story) is gone from what they had too. */
@@ -1162,8 +1174,10 @@ static void weapons_tick(void)
     for (uint32_t a = 0x5891D0; wrote && a < 0x5891D0 + 4 * 0x80; a += 4)
         marked |= MEM8(a + 2) && MEM16(a) != 0xFFFF && MEM8(a + 3) == s_mark;
     if (wrote && !marked) {
+#ifndef NGB_FAULT_ONLY
         if (getenv("NGB_CHEAT_LOG"))
             fprintf(stderr, "[CHEAT] all weapons: none of its slots in the bag (another save), the record ends\n");
+#endif
         memset(s_had, 0, sizeof s_had);
         seen = 0;
     }
@@ -1276,9 +1290,11 @@ static void cheat_tick(void)
         env_read = 1;
     }
     if (health_fill()) {                               /* Infinite Health */
+#ifndef NGB_FAULT_ONLY
         static int told;
         if (!told++ && getenv("NGB_CHEAT_LOG"))
             fprintf(stderr, "[CHEAT] health filled\n");
+#endif
     }
     uint16_t most = MEM16(0x58A56C);
     if (s_cheat[1] && most && most < 0x8000 && MEM16(0x58A56E) < most) {
@@ -1501,8 +1517,10 @@ loc_001DB595: ;
 
 void sub_001DB520(void)
 {
+#ifndef NGB_FAULT_ONLY
     if (ENV_ONCE("NGB_FLAG_LOG"))
         fprintf(stderr, "[FLAG] %u (all difficulties %d)\n", ecx, s_all_difficulties);
+#endif
     if ((s_all_difficulties && ecx >= 5 && ecx <= 9) || (s_all_costumes && ecx >= 1 && ecx <= 4) ||
         (ecx >= 10 && ecx <= 12 && s_unlock[ecx - 10])) {
         eax = 1;

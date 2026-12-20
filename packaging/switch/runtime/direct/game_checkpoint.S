@@ -1,6 +1,5 @@
-/* The entry gates already keep &g_regs in x28. Keep the counters together
- * on its preceding cache lines. The public symbols still name the same
- * storage for the scheduler, generated code and crash report. */
+/* Entry gates keep &g_regs in x28. The scheduler and retained helpers
+ * share fixed offsets relative to that register in both builds. */
 .section .data.ngb_guest_state,"aw",%progbits
 .balign 64
 .macro field name, bytes
@@ -10,19 +9,29 @@
     .size \name,\bytes
 \name:
 .endm
+#ifdef NGB_FAULT_ONLY
+    /* Retained helpers address the scheduler relative to x28. Keep the ABI
+     * offsets as padding, without exporting or writing a history array. */
+    .space 8
+#else
 field ngb_reg_entries, 8
     .quad 0
+#endif
 field ngb_guest_polls, 8
     .quad 0
 field ngb_poll_mask, 4
     .word 3
 field ngb_pending_dpcs, 4
     .word 0
+#ifdef NGB_FAULT_ONLY
+    .space 168
+#else
 field ngb_reg_current_va, 4
     .word 0
     .balign 64
 field ngb_reg_recent, 128
     .space 128
+#endif
 field g_regs, 512
     .space 512
 .purgem field
@@ -37,17 +46,20 @@ ngb_reg_checkpoint:
     /* Polls between entries update the ticket independently. Use the
      * same access width for both counters on each side of those writes.
      * The cold path still receives the original counters in memory. */
+#ifndef NGB_FAULT_ONLY
     ldur x1, [x28, #-192]
+#endif
     ldur x2, [x28, #-184]
     ldp w3, w4, [x28, #-176]
     add x2, x2, #1
-    /* For all three event addresses, every set bit in [5,11] also
+    /* For all event addresses, every set bit in [5,11] also
      * appears ten positions higher. Most aligned game entries fail
      * this test. Compare all 32 bits on the remaining candidates. */
     bic w5, w0, w0, lsr #10
     tst w5, #0xfe0
     b.eq .Lcheck_event
 .Lrecord:
+#ifndef NGB_FAULT_ONLY
     add x5, x1, #1
     cmp x5, #48
     b.ls .Levent
@@ -56,6 +68,7 @@ ngb_reg_checkpoint:
     stur w0, [x28, #-168]
     str w0, [x6, x1, lsl #2]
     stur x5, [x28, #-192]
+#endif
     stur x2, [x28, #-184]
     tst x2, x3
     ccmp w4, #0, #0, ne
@@ -71,9 +84,11 @@ ngb_reg_checkpoint:
     mov w5, #0xdc50
     movk w5, #0x31, lsl #16
     ccmp w0, w5, #4, ne
+#ifndef NGB_FAULT_ONLY
     mov w5, #0xc310
     movk w5, #0x3c, lsl #16
     ccmp w0, w5, #4, ne
+#endif
     b.ne .Lrecord
 .Levent:
     stp x29, x30, [sp, -16]!

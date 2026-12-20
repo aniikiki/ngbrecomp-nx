@@ -8,8 +8,11 @@ struct disc_read {
     struct disc_read *next, *work_next;
     uint32_t handle, event, ios, target, length, received, status;
     int64_t offset;
-    int cancelled, timed;
+    int cancelled;
+#ifndef NGB_FAULT_ONLY
+    int timed;
     uint64_t issued, started, finished, warmed;
+#endif
     atomic_bool ready;
     char path[1024];
     uint8_t data[];
@@ -42,16 +45,22 @@ static void *disc_reader(void *unused)
         if (!work_head) work_tail = &work_head;
         pthread_mutex_unlock(&disc_lock);
 
+#ifndef NGB_FAULT_ONLY
         if (r->timed) r->started = ngb_elapsed_ns();
+#endif
         if (!file || strcmp(path,r->path)) {
             if (file) fclose(file);
             strcpy(path,r->path);
             file = fopen(path,"rb");
         }
         r->status = ngb_disc_stream_read(file,r->data,r->length,r->offset,&r->received);
+#ifndef NGB_FAULT_ONLY
         if (r->timed) r->finished = ngb_elapsed_ns();
+#endif
         if (!r->status) ngb_file_disc_textures(disc_leaf(path),r->offset,r->data,r->received);
+#ifndef NGB_FAULT_ONLY
         if (r->timed) r->warmed = ngb_elapsed_ns();
+#endif
         atomic_store_explicit(&r->ready,1,memory_order_release);
     }
     if (file) fclose(file);
@@ -72,8 +81,13 @@ static int queue_disc_read(const char *path, const uint32_t *a, int64_t offset, 
     }
     r->next = r->work_next = NULL;
     r->handle = a[0]; r->event = a[1]; r->ios = a[4]; r->target = a[5];
-    r->length = a[6]; r->offset = offset; r->cancelled = 0; r->timed = timed;
+    r->length = a[6]; r->offset = offset; r->cancelled = 0;
+#ifndef NGB_FAULT_ONLY
+    r->timed = timed;
     r->issued = timed ? ngb_elapsed_ns() : 0;
+#else
+    (void)timed;
+#endif
     strcpy(r->path,path);
     atomic_init(&r->ready,0);
     store32(r->ios,NGB_FS_PENDING); store32(r->ios + 4,0);
@@ -91,7 +105,9 @@ void ngb_disc_reads_poll(void)
     while (disc_head && atomic_load_explicit(&disc_head->ready,memory_order_acquire)) {
         struct disc_read *r = disc_head;
         if (!r->cancelled) {
+#ifndef NGB_FAULT_ONLY
             uint64_t start = r->timed ? ngb_elapsed_ns() : 0;
+#endif
             if (r->received) {
                 memcpy((void *)ngb_guest_pointer(r->target,r->received),r->data,r->received);
                 if (!r->status) ngb_warning_file_read(disc_leaf(r->path),r->offset);
@@ -99,6 +115,7 @@ void ngb_disc_reads_poll(void)
             store32(r->ios + 4,r->received); store32(r->ios,r->status);
             ngb_file_disc_completed(r->handle,r->offset,r->received,r->status);
             if (r->event) ngb_io_event(r->event,1);
+#ifndef NGB_FAULT_ONLY
             if (start) {
                 uint64_t end = ngb_elapsed_ns();
                 if (ngb_scene_active) ngb_scene_file_time(r->received,end-start);
@@ -113,6 +130,7 @@ void ngb_disc_reads_poll(void)
                 }
 #endif
             }
+#endif
         }
         disc_head = r->next;
         if (!disc_head) disc_tail = &disc_head;

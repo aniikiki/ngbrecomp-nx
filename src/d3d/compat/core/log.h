@@ -2,6 +2,9 @@
 #pragma once
 #include <cstdio>
 
+#ifdef NGB_FAULT_ONLY
+#define LOG_FIRST(...) ((void)0)
+#else
 #define LOG_FIRST(n, ...)                                       \
     do {                                                        \
         static int log_first_count_ = 0;                        \
@@ -11,3 +14,4 @@
             std::fputc('\n', stderr);                           \
         }                                                       \
     } while (0)
+#endif

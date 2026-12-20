@@ -67,9 +67,11 @@ static inline void ambient_channels(const uint8_t *src, uint8_t *frame,
     put_word(frame - 4, 0x317e20);
     put_word(frame - 8, bp);
     g_ebp = g_seh_ebp = low - 8;
+#ifndef NGB_FAULT_ONLY
     for (unsigned i = 0; i < 3; ++i)
         ngb_reg_recent[ngb_reg_entries++ & 31] = 0x36fdb8;
     ngb_reg_current_va = 0x36fdb8;
+#endif
     ngb_guest_polls += polls;
     put_word(rx_ram + 0x9ac480, rgb);
 }
@@ -89,7 +91,7 @@ static inline bool prepare_light(void) {
     if (!src || !frame || !out || frame < rx_ram + NGB_VM_BEGIN ||
         overlaps(src, 76, frame, size) || overlaps(src, 76, out, 124)) return false;
     if (!slot) {
-        if (ngb_reg_entries > UINT64_MAX - 4) return false;
+        if (NGB_ENTRY_OVERFLOW(4)) return false;
         const uint8_t *full = ordinary(low - 48, size + 48);
         if (!full || overlaps(full, size + 48, src, 76) ||
             overlaps(src, 76, rx_ram + 0x9ac480, 4)) return false;
@@ -104,7 +106,7 @@ static inline bool prepare_light(void) {
     if (target != 0x317e3d && target != 0x317e54 && target != 0x317e71 && target != 0x317e8e)
         return false;
 
-    ngb_reg_current_va = ngb_reg_recent[ngb_reg_entries++ & 31] = 0x317dc0;
+    NGB_RECORD_ENTRY(0x317dc0);
     ++ngb_guest_polls;
     put_word(frame, rx_di);
     put_word(frame + 4, rx_b);

@@ -12,8 +12,7 @@ typedef struct {
 } ContactRegs;
 
 static inline void contact_entry(uint32_t address) {
-    uint64_t n = ngb_reg_entries++;
-    ngb_reg_recent[n & 31] = ngb_reg_current_va = address;
+    NGB_RECORD_ENTRY(address);
     ++ngb_guest_polls;
 }
 

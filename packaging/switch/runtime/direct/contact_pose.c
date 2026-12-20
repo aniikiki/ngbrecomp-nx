@@ -111,11 +111,13 @@ static inline bool reject_sphere(uint32_t sphere, uint32_t bounds, float32x4_t o
     g_xmm2 = XMM_SCALAR(distance);
     g_xmm3 = XMM_SCALAR(p[3]);
     g_xmm4 = XMM_SCALAR(upper);
+#ifndef NGB_FAULT_ONLY
     uint64_t n = ngb_reg_entries;
     ngb_reg_recent[n & 31] = 0x140af0;
     ngb_reg_recent[(n + 1) & 31] = 0x3059a0;
     ngb_reg_recent[(n + 2) & 31] = ngb_reg_current_va = 0x3066b0;
     ngb_reg_entries = n + 3;
+#endif
     ngb_guest_polls += 4;
     rx_a = 0;
     rx_c = 0x950180;
@@ -181,10 +183,12 @@ next_row:
         255, 65535, desc[37], word(desc), rx_sp + 32, rx_sp + 48, word(sp + 20), word(row - 6)
     };
     memcpy(call + 4, args, sizeof args);
+#ifndef NGB_FAULT_ONLY
     uint64_t n = ngb_reg_entries;
     ngb_reg_recent[n & 31] = 0x3059a0;
     ngb_reg_recent[(n + 1) & 31] = ngb_reg_current_va = 0x328232;
     ngb_reg_entries = n + 2;
+#endif
     ngb_guest_polls += 2;
     g_ebp = g_seh_ebp = bp;
     g_xmm0 = XMM_SCALAR(v[2][2]);

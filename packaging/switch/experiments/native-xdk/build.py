@@ -1,6 +1,6 @@
 """Isolated full-XDK replacement replay, using the packaged ARM guest objects.
 
-Run 'guest' in ngb-switch-nxvk:dev, then 'host' in ngb-switch-host:direct0331.
+Run 'guest --player' before packaging, or 'guest' for host measurements, in ngb-switch-nxvk:dev, then 'host' in ngb-switch-host:direct0331.
 Generated game code stays under the ignored build tree. Neither step deploys.
 """
 from pathlib import Path
@@ -21,6 +21,7 @@ runtime = root / 'packaging/switch/runtime'
 experiment = Path(__file__).resolve().parent
 full = base / 'core-perf/opening-full-page'
 
+player = '--player' in sys.argv
 if sys.argv[1] == 'guest':
     # Strict coverage includes unnamed library entries, not only the 94 API hooks.
     counts = {}
@@ -42,7 +43,10 @@ if sys.argv[1] == 'guest':
     from particle_guest import transform as prepare_particles
     assert 'recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }' in (runtime / 'runtime.c').read_text()
     particle_unit = 'recomp_0009.c'
-    (out / particle_unit).write_text(prepare_particles((base / 'gen' / particle_unit).read_text()))
+    particles = prepare_particles((base / 'gen' / particle_unit).read_text())
+    if player:
+        particles = re.sub(r'    (?:g_icall_trace\[|\+\+g_icall_).*?\n', '', particles)
+    (out / particle_unit).write_text(particles)
     script = (root / 'packaging/switch/arm-registers/compile.py').read_text().split("f=o/'entry.S'")[0]
     script = script.replace("o=Path(os.environ.get('NGB_REG_OUT',w.parent/'native-regs'))", f'o=Path({str(out)!r})')
     script, n = re.subn(r'^ns=\[[\d,]+\]$', 'ns=list(range(47))', script, flags=re.M)
@@ -53,6 +57,9 @@ if sys.argv[1] == 'guest':
     script = script.replace('#define ngb_fast_page_bytes reg_pages', '')
     script = script.replace(' sp.run(c,cwd=w,check=True)', " c[-1]=str(o/n);c[1:1]=['-I'+str(w.parent/'gen')]\n sp.run(c,cwd=w,check=True)")
     script = script.replace('ex.map(build,units)', "ex.map(build,['recomp_0009.c','recomp_0044.c','recomp_0045.c'])")
+    if player:
+        script = script.replace(' sp.run(c,cwd=w,check=True)',
+            " c[-1:-1]=['-DNGB_FAULT_ONLY','-include',str(r/'direct/player_calls.h')]\n sp.run(c,cwd=w,check=True)")
     exec(compile(script, 'native-xdk-guest', 'exec'), {})
     # Use the same shared exit gates as the retained particle object. The two
     # XDK units below already contain explicit register synchronisation.
@@ -64,16 +71,19 @@ if sys.argv[1] == 'guest':
     from particle_guest import audit
     particle_obj = particle_unit + '.o'
     cc = '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc'
-    audit(full / particle_obj, out / particle_obj, cc.replace('gcc', 'objdump'))
+    audit(full / particle_obj, out / particle_obj, cc.replace('gcc', 'objdump'), player=player)
     # The register synchronisation is already in the assembly emitted above.
     # Keeping it explicit needs no changes to the shared exit-gate table.
     for unit in (44, 45):
         name = f'recomp_{unit:04}.c'
         sp.run([cc, '-c', out / (name + '.s'), '-o', out / (name + '.o')], check=True)
     from material_guest import build as build_material_guest
-    build_material_guest(root, out)
+    build_material_guest(root, out, player=player)
     from guarded_guest import compile_guest
-    compile_guest(root, out / 'guarded', runtime / 'direct', counts)
+    compile_guest(root, out / 'guarded', runtime / 'direct', counts, player=player)
+    if player:
+        from player_dispatch import compile_dispatch
+        compile_dispatch(root, out)
     print('Intercepted', len(counts), 'D3D library entries; material bridges retain the shipped PGO object.')
 elif sys.argv[1] == 'host':
     control = '--control' in sys.argv
@@ -175,7 +185,7 @@ elif sys.argv[1] == 'host':
         return str(obj)
     driver = (experiment / 'replay.c').read_text()
     if diagnostics:
-        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,1.00,'))
+        (sources / 'native_combat_perf.inc').write_text((runtime / 'combat_perf.inc').read_text().replace('#SESSION,0.56.25,','#SESSION,1.01,'))
     runtime_source = (runtime / 'runtime.c').read_text().replace('RECOMP_TLS RecompRegs g_regs;', 'RecompRegs g_regs;')
     runtime_source = runtime_source.replace('        ngb_menu_draw(cursor);', '        extern void replay_unlock(uint32_t); replay_unlock(g_ebx);\n        ngb_menu_draw(cursor);')
     if not control: runtime_source = '#define NGB_COMPACT_CHECKPOINT 1\n' + runtime_source

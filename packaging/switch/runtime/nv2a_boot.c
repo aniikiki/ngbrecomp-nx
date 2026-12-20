@@ -406,10 +406,12 @@ static void dispatch_method(unsigned sub, uint32_t method, uint32_t value)
         uint32_t *eng = &fifo_regs[NV_PFIFO_CACHE1_ENGINE / 4];
         *eng = (*eng & ~(3u << (4*sub))) | (1u << (4*sub));
         fifo_regs[NV_PFIFO_CACHE1_PULL1 / 4] = 1;
+#ifndef NGB_FAULT_ONLY
         char line[112];
         snprintf(line, sizeof(line), "PFIFO bind sub=%u handle=%08x instance=%08x class=%02x",
                  sub, value, instance, words[0] & 255u);
         ngb_kernel_log(line);
+#endif
     }
     for (unsigned i = 0; i < 5; ++i)
         graph_regs[NV_PGRAPH_CTX_SWITCH1/4 + i] = graph_regs[(NV_PGRAPH_CTX_CACHE1 + 32*i)/4 + sub];
@@ -461,14 +463,16 @@ static unsigned retire_state_packets(uint32_t first, uint32_t base, uint32_t get
     do {
         *state = ((header & NV_PFIFO_CACHE1_DMA_STATE_METHOD) + 4 * (words - 1)) & NV_PFIFO_CACHE1_DMA_STATE_METHOD;
         used += words;
-        ++packets;
+        if (NGB_DIAG) ++packets;
         if (used == available) break;
         memcpy(&header, mapped + off + used * 4, 4);
         words = state_packet_size(header);
     } while (words && words <= available - used);
-    packet_count += packets;
-    param_count += used - packets;
-    direct_batched_words += used - packets;
+    if (NGB_DIAG) {
+        packet_count += packets;
+        param_count += used - packets;
+        direct_batched_words += used - packets;
+    }
     return used * 4;
 }
 #endif
@@ -546,7 +550,7 @@ static void execute_dma(uint32_t put)
                     if (words) {
 #ifdef NGB_DIRECT3D
                         consumed = count;
-                        direct_batched_words += count - 1;
+                        if (NGB_DIAG) direct_batched_words += count - 1;
 #else
                         if (increment) {
                             consumed += ngb_scene_submit_state(method + 4, words, count - 1);
@@ -561,7 +565,7 @@ static void execute_dma(uint32_t put)
             if (increment) method = (method + consumed * 4) & NV_PFIFO_CACHE1_DMA_STATE_METHOD;
             *state = (*state & ~(NV_PFIFO_CACHE1_DMA_STATE_METHOD | NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT)) |
                      method | ((remaining-consumed) << 18);
-            param_count += consumed;
+            if (NGB_DIAG) param_count += consumed;
             *get += 4 * consumed;
             if (notify) { context_wait = 1; return; }
             if (flip_wait) return;
@@ -578,7 +582,7 @@ static void execute_dma(uint32_t put)
         if (type == 0 || type == 0x40000000u) {
             *state = (word & (NV_PFIFO_CACHE1_DMA_STATE_METHOD | NV_PFIFO_CACHE1_DMA_STATE_SUBCHANNEL |
                               NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT)) | (type != 0);
-            ++packet_count;
+            if (NGB_DIAG) ++packet_count;
             *get += 4;
             continue;
         }
@@ -609,7 +613,7 @@ uint64_t ngb_fifo_time_ns(void)
 
 static void submit_dma(uint32_t put)
 {
-    if (put != fifo_regs[NV_PFIFO_CACHE1_DMA_GET/4]) {
+    if (NGB_DIAG && put != fifo_regs[NV_PFIFO_CACHE1_DMA_GET/4]) {
         fifo_start = ngb_elapsed_ns();
         execute_dma(put);
         fifo_ns += ngb_elapsed_ns() - fifo_start;
@@ -759,8 +763,8 @@ void ngb_nv2a_write32(uint32_t va, uint32_t value)
 #endif
             if (context_wait || flip_wait) return;
             {
-                batch_first = fifo_regs[NV_PFIFO_CACHE1_DMA_GET/4];
-                packet_count = param_count = 0;
+                if (NGB_DIAG) batch_first = fifo_regs[NV_PFIFO_CACHE1_DMA_GET/4];
+                if (NGB_DIAG) packet_count = param_count = 0;
             }
             submit_dma(value);
         }

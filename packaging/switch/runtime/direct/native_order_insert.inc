@@ -1,15 +1,19 @@
 /* A draw item is three guest words followed by two links in the title's
  * fixed pool. Insert the producer's descriptor in place, so even callbacks
  * which inspect or relink the live tree see the original nodes and order. */
+#ifndef NGB_FAULT_ONLY
 extern __attribute__((visibility("hidden"))) uint64_t ngb_reg_entries;
 extern __attribute__((visibility("hidden"))) uint32_t ngb_reg_recent[32], ngb_reg_current_va;
+#endif
 
 int ngb_direct_order_insert(void)
 {
     enum { pool = 0x950a78, stride = 20, capacity = 768, max_depth = 32 };
     if (!ngb_fast_ram || ngb_pending_dpcs || (ngb_poll_mask & (ngb_poll_mask + 1u)) ||
-        (esp & 3) || esp < NGB_VM_BEGIN + 24 * max_depth + 8 || esp > NGB_RAM_BYTES - 16 ||
-        ngb_reg_entries < 48 || ngb_reg_entries > UINT64_MAX - (max_depth + 1)) return 0;
+        (esp & 3) || esp < NGB_VM_BEGIN + 24 * max_depth + 8 || esp > NGB_RAM_BYTES - 16) return 0;
+#ifndef NGB_FAULT_ONLY
+    if (ngb_reg_entries < 48 || ngb_reg_entries > UINT64_MAX - (max_depth + 1)) return 0;
+#endif
     const uint32_t *args = (const uint32_t *)ngb_ram_span(esp, 16);
     if (!args) return 0;
     uint32_t root = args[1], input = args[2], mode = args[3];
@@ -87,9 +91,11 @@ int ngb_direct_order_insert(void)
     ecx = key;
     edx = next;
     esp += 4;
+#ifndef NGB_FAULT_ONLY
     for (unsigned i = 0; i <= depth; ++i) ngb_reg_recent[(ngb_reg_entries + i) & 31] = 0x00308bf0;
     ngb_reg_current_va = 0x00308bf0;
     ngb_reg_entries += depth + 1;
+#endif
     ngb_guest_polls += polls;
     return 1;
 }

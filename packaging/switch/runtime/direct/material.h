@@ -2,7 +2,12 @@
 #include "recomp_funcs.h"
 
 enum { MaterialLight, MaterialConstant1, MaterialConstant4, MaterialTexture, MaterialStream, MaterialCount };
+#ifdef NGB_FAULT_ONLY
+#define NGB_MATERIAL_HIT(index) ((void)0)
+#else
 extern uint64_t ngb_material_hits[MaterialCount];
+#define NGB_MATERIAL_HIT(index) (++ngb_material_hits[index])
+#endif
 
 /* SetLight's x87 normalization in the supported XBE. Within this range
  * every intermediate fits binary32, including the reciprocal-square-root
@@ -52,7 +57,7 @@ static inline int ngb_normalize_light(void)
     g_fp_stack[(top - 3) & 7] = correction;
     g_fp_stack[(top - 4) & 7] = scaled;
     g_fp_stack[(top - 5) & 7] = zz;
-    ++ngb_material_hits[MaterialLight];
+    NGB_MATERIAL_HIT(MaterialLight);
     return 1;
 }
 
@@ -85,7 +90,7 @@ static inline int ngb_write_constants(unsigned count)
         memcpy(&mm4, src + 32, 8); memcpy(&mm5, src + 40, 8);
         memcpy(&mm6, src + 48, 8); memcpy(&mm7, src + 56, 8);
     }
-    ++ngb_material_hits[count == 1 ? MaterialConstant1 : MaterialConstant4];
+    NGB_MATERIAL_HIT(count == 1 ? MaterialConstant1 : MaterialConstant4);
     ecx = target;
     return 1;
 }
@@ -117,7 +122,7 @@ static inline int ngb_write_texture_packet(uint32_t texture, uint32_t stage)
         packet[6] = (((size & 0xfff) + 1) << 16) | height;
         edi = stack[0];
     }
-    ++ngb_material_hits[MaterialTexture];
+    NGB_MATERIAL_HIT(MaterialTexture);
     ebx = eax + bytes;
     return 1;
 }
@@ -153,6 +158,6 @@ static inline unsigned ngb_bind_stream(uint32_t stride)
     eax = MEM32(0x3D83D0);
     slot[0] = stride;
     slot[2] = ebx;
-    ++ngb_material_hits[MaterialStream];
+    NGB_MATERIAL_HIT(MaterialStream);
     return path;
 }

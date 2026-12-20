@@ -45,7 +45,9 @@ static void reap_thread_objects(void)
         } else p=&r->next;
     }
 }
+#ifndef NGB_FAULT_ONLY
 static uint64_t fiber_switches, skipped_event_waits;
+#endif
 
 /* Xbox workers are cooperative. Examine a parked waiter's condition before
  * restoring an entire fiber just to discover that the event is still clear.
@@ -96,7 +98,9 @@ static unsigned next_worker(uint64_t now)
 {
     unsigned skipped = 0;
     unsigned next = choose_worker(now, now, &skipped);
+#ifndef NGB_FAULT_ONLY
     skipped_event_waits += skipped;
+#endif
     return next;
 }
 
@@ -111,16 +115,22 @@ static void yield_worker(void)
     struct worker *old = &workers[running_worker], *dest = &workers[next];
     old->regs = g_regs;
     old->ordinal = pending_ordinal;
+#ifndef NGB_FAULT_ONLY
     old->va = current_va;
+#endif
 #ifdef NGB_NATIVE_DIAG
     extern void ngb_native_diag_switch(unsigned, uint64_t);
     if (ngb_combat_enabled) ngb_native_diag_switch(next, switch_time - start_ns);
 #endif
     running_worker = next;
     g_regs = dest->regs;
+#ifndef NGB_FAULT_ONLY
     current_va = dest->va;
+#endif
     pending_ordinal = dest->ordinal;
+#ifndef NGB_FAULT_ONLY
     ++fiber_switches;
+#endif
     ngb_ctx_switch(&old->sp, dest->sp);
 }
 
@@ -235,7 +245,9 @@ static void reset_workers(void)
     while(retired) { struct retired_worker *r=retired;retired=r->next;free(r); }
     memset(workers, 0, sizeof(workers));
     running_worker = 0; next_worker_id=2;
+#ifndef NGB_FAULT_ONLY
     fiber_switches = skipped_event_waits = 0;
+#endif
 }
 
 static struct worker *worker_object(uint32_t object)

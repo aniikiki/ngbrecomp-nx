@@ -64,6 +64,9 @@ extern "C" void ngb_d3d_mesh_loaded(uint32_t address, uint32_t iterator) {
 }
 
 static bool NativeMeshEnabled() {
+#ifdef NGB_FAULT_ONLY
+    return NativeMaterialEnabled();
+#else
     if (!NativeMaterialEnabled()) return false;
     static const unsigned mode = [] {
         const char* v = std::getenv("NGB_NATIVE_MESH");
@@ -71,6 +74,7 @@ static bool NativeMeshEnabled() {
     }();
     unsigned phase = (native_frames / 8) & 3;
     return mode == 2 ? phase == 1 || phase == 2 : mode;
+#endif
 }
 
 // Owned by the current game thread until it reaches a callback, a scheduler
@@ -117,16 +121,22 @@ extern "C" void ngb_d3d_model_world(uint32_t matrix) {
 }
 extern "C" void ngb_d3d_mesh_scope(int enter) {
     if (!native_model_depth) native_mesh_coherent = false;
+#ifndef NGB_FAULT_ONLY
     if (enter) ++native_mesh_batches;
+#endif
 }
 extern "C" int ngb_d3d_mesh_allowed(uint32_t address) {
+#ifndef NGB_FAULT_ONLY
     ++native_mesh_attempts;
+#endif
     return ngb_native_mesh_enabled && NativeMeshEnabled() && R32(address + 8) <= 4;
 }
 extern "C" int ngb_direct_begin_texture_stage(uint32_t address, uint32_t return_slot, uint32_t texture);
 extern "C" int ngb_d3d_mesh_fixed(uint32_t address, uint32_t return_slot) {
     NativeFlush(); NativeDiagScope diag(ND_STATE);
+#ifndef NGB_FAULT_ONLY
     ++material_batches;
+#endif
     return material::PrepareMesh(address, return_slot, [](uint32_t mesh, uint32_t slot, uint32_t texture) {
         return !native_flushing && (!native_push || R32(kNativeDevice) == native_read) &&
             ngb_direct_begin_texture_stage(mesh, slot, texture);
@@ -203,10 +213,14 @@ extern "C" void ngb_d3d_mesh_modulate(unsigned stage, uint32_t color) {
 extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
     if (!R32(address + 0x1c)) return;
     NativeFlush();
+#ifndef NGB_FAULT_ONLY
     if (native_mesh_coherent) ++native_mesh_reused;
     else ++native_mesh_syncs;
+#endif
     SyncOwnedState(address);
+#ifndef NGB_FAULT_ONLY
     ++native_mesh_draws;
+#endif
     // Pin no pointer across the flush or draw. If one ordinary page holds
     // both the vertex record and geometry, validate that page only once.
     const auto* page = static_cast<const uint8_t*>(kernel::ReadPage(address + 4, 24));
@@ -257,6 +271,7 @@ extern "C" void ngb_d3d_mesh_draw(uint32_t address) {
 }
 #include "native_scene_draw.inc"
 
+#ifndef NGB_FAULT_ONLY
 extern "C" void ngb_d3d_mesh_stats(uint64_t out[8]) {
     out[0] = native_frames; out[1] = ngb_native_mesh_enabled;
     out[2] = native_mesh_attempts; out[3] = native_mesh_batches;
@@ -266,6 +281,7 @@ extern "C" void ngb_d3d_mesh_stats(uint64_t out[8]) {
     ngb_native_mesh_enabled = NativeMeshEnabled();
 }
 
+#endif
 #ifdef NGB_NATIVE_XDK
 // An idle poll still observes the render thread's completion fence. Leave
 // pending draws, visibility changes and callbacks to the usual service.

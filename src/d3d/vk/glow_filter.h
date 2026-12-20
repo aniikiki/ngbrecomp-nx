@@ -229,6 +229,7 @@ void VulkanBackend::ApplyContinuousGlow(const State& s,const Assembled& a,uint32
         rt.img.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_LINEAR);
     Barrier(filtered,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);Barrier(rt.img,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     rt.drawn=true;rt.ms_stale=rt.samples>1;continuous_record_[stage]={s.rt.data&0x7FFFFFFFu,presents_};
+#ifndef NGB_FAULT_ONLY
     if (++continuous_hits_[stage]<=4 || continuous_hits_[stage]%600==0) {
         std::fprintf(stderr,"[GLOW-CONTINUOUS] frame %u stage %d source %ux%u working %ux%u target %ux%u %s\n",
             presents_,stage,input.w,input.h,w,h,rt.img.w,rt.img.h,stage?"continuous box":"area-filtered bright extraction");
@@ -236,4 +237,5 @@ void VulkanBackend::ApplyContinuousGlow(const State& s,const Assembled& a,uint32
         std::fprintf(stderr,"[GLOW-FOOTPRINT] frame %u stage %d aspect %.9g native span %.9g %.9g\n",
             presents_,stage,footprint.aspect,footprint.x,footprint.y);
     }
+#endif
 }

@@ -171,9 +171,12 @@ debug knobs out once it is the default.
   these optimizations from the first menu frame. Single-sample 1x uses the hardware linear filter.
   With MSAA off, all three resolutions also use a hardware discard rectangle inside the mission
   border's transparent centre. The renderer verifies the decoded
-  palette, the sampled atlas region and the blend before excluding pixels from the draw. With
-  `/switch/ngb-runtime/diagnostics.flag` present, the player records main-menu GPU and
-  presentation timings in `logs/game-perf.csv`.
+  palette, the sampled atlas region and the blend before excluding pixels from the draw.
+
+- From 1.01 the Switch player ignores `diagnostics.flag`, `boot.flag` and `menu-perf.flag`.
+  Performance recording is available in the isolated host replay. The player opens
+  `logs/error.log` only for errors and keeps the libnx exception handler. The optional
+  FPS display and shader cache still work independently of logging.
 
 - The Tairon drawbridge towers (chapter 8): two map sections lay rubble and blocks in one plane, cut into
   different triangles, and their depths tie within a few steps either way -- in xemu's renderer too, the

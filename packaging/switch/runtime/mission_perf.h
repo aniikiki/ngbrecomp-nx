@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 enum { MP_STRIP, MP_READ, MP_UPLOAD, MP_GL_DRAW, MP_VK_DRAW, MP_VK_PRESENT, MP_FLIP, MP_THUMB_HIT, MP_THUMB_MISS, MP_PAD, MP_FINISH, MP_POST_FINISH, MP_COUNT };
-#if defined(NGB_PLAYER_BUILD) || defined(NGB_MISSION_PROBE)
+#if !defined(NGB_FAULT_ONLY) && (defined(NGB_PLAYER_BUILD) || defined(NGB_MISSION_PROBE))
 #ifdef __cplusplus
 extern "C" {
 #endif

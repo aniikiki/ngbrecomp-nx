@@ -504,6 +504,9 @@ int rebuild() {
 }
 
 int present(const NgbScreenFrame& frame, uint64_t* times) {
+#ifdef NGB_FAULT_ONLY
+    times = nullptr;
+#endif
     if (!enabled.load()) return -1;
     const auto& d = *ctx.d;
     auto& slot = win.slots[win.next % win.slots.size()];

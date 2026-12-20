@@ -86,7 +86,9 @@ static void SceneDrawSurface(uint32_t m, float alpha, uint32_t weight, unsigned 
     bool profile = ngb_native_diag_on;
     if (profile) ngb_direct_mesh_scope(1);
 #endif
+#ifndef NGB_FAULT_ONLY
     ++native_mesh_attempts; ++native_mesh_batches; ++material_batches;
+#endif
     NativeFlush();
     uint32_t fade = 0, saved_alpha = 0;
     W32(0x44b3c4, std::bit_cast<uint32_t>(alpha));
@@ -206,7 +208,9 @@ static bool SceneQueueQuad(uint32_t m, uint32_t world, float alpha, unsigned wei
     q.stream = g_state.streams[0];
     q.texture = g_state.textures[0];
     std::memcpy(q.indices.data(), indices, sizeof q.indices);
+#ifndef NGB_FAULT_ONLY
     ++native_mesh_attempts; ++native_mesh_batches; ++material_batches; ++native_mesh_draws; ++native_mesh_reused;
+#endif
     if (scene_quad_count == scene_quads.size()) ngb_scene_flush_quads();
     W32(0x44b3c4, R32(0x41494c));
 #ifdef NGB_NATIVE_DIAG

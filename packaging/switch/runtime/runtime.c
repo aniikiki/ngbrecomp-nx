@@ -31,6 +31,9 @@
 #include <stdarg.h>
 #include <time.h>
 #include <errno.h>
+#ifdef NGB_FAULT_ONLY
+#include <libavutil/log.h>
+#endif
 #ifdef __SWITCH__
 #include <switch/arm/counter.h>
 #endif
@@ -57,8 +60,10 @@ RECOMP_TLS RecompRegs g_regs;
 ptrdiff_t g_xbox_mem_offset;
 uint32_t g_xbox_code_lo, g_xbox_code_hi, g_recomp_capture_va;
 int g_force_return;
+#ifndef NGB_FAULT_ONLY
 volatile uint32_t g_icall_trace[16], g_icall_trace_idx;
 volatile uint64_t g_icall_count, g_icall_guard_hits, g_icall_guard_misses;
+#endif
 
 static unsigned char *ram;
 /* Image sections stay resident for the boot. The USB driver passes a buffer
@@ -79,11 +84,18 @@ static int pin_image(uint32_t va, uint32_t bytes, int unlock)
 static _Alignas(16) unsigned char physical_page_zero[4096];
 static uint16_t page_zero_pins;
 static _Alignas(16) unsigned char kernel_page[4096];
+#ifndef NGB_FAULT_ONLY
 static FILE *boot_log;
+#endif
 static jmp_buf stop_context;
 static atomic_bool cancel;
 static int stopped_status;
 static char stopped_reason[256];
+#ifdef NGB_FAULT_ONLY
+/* The startup deadline is the only error using this value in the player.
+ * Do not maintain a live guest PC solely to print it on timeout. */
+#define current_va 0u
+#else
 #ifdef NGB_REGISTER_PACKAGE
 /* Referenced by the candidate's ARM checkpoint, on the single guest thread. */
 #define current_va ngb_reg_current_va
@@ -99,6 +111,7 @@ __attribute__((visibility("hidden"))) uint64_t entries;
 #else
 static uint32_t current_va, recent[32];
 static uint64_t entries;
+#endif
 #endif
 static uint32_t thunk_ordinals[512], pending_ordinal;
 static _Atomic uint64_t start_ns;
@@ -125,15 +138,19 @@ uint64_t ngb_guest_polls;
 unsigned ngb_poll_mask = 3;
 unsigned ngb_pending_dpcs;
 #endif
+#ifndef NGB_FAULT_ONLY
 static int reported_contiguous_access;
+#endif
 static uint32_t menu_cursor;
 static uint32_t flicker_filter, luma_filter, saved_av_data;
 static unsigned thunk_count, thread_count;
 /* A pool block owns a separate committed VM reservation. Keep its original
  * size for ExQueryPoolBlockSize and only allow freeing live pool blocks. */
 static uint32_t pool_sizes[(NGB_VM_END-NGB_VM_BEGIN)/4096];
+#ifndef NGB_FAULT_ONLY
 static atomic_uint log_lines;
 static unsigned syscall_seen[512];
+#endif
 static struct { uint32_t address, depth, owner; } locks[64];
 static uint32_t shutdown_registrations[32];
 static int delivering_callback;
@@ -182,6 +199,9 @@ uint64_t ngb_elapsed_ns(void)
     return origin ? now_ns() - origin : 0;
 }
 
+#ifdef NGB_FAULT_ONLY
+#define note(...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
+#else
 #ifdef __SWITCH__
 int ngb_mmio_trace_enabled(void) { return boot_log && log_lines < 2048; }
 #endif
@@ -205,6 +225,7 @@ static void note(const char *format, ...)
         fflush(boot_log);
 }
 
+#endif
 _Noreturn void ngb_stop(const char *reason, uint32_t detail)
 {
 #ifdef NGB_DIRECT3D
@@ -212,6 +233,7 @@ _Noreturn void ngb_stop(const char *reason, uint32_t detail)
 #endif
     report_workers();
     snprintf(stopped_reason, sizeof(stopped_reason), "%s: 0x%08x", reason, detail);
+#ifndef NGB_FAULT_ONLY
     note("[STOP] %s; function=%08x esp=%08x entries=%llu icalls=%llu",
          stopped_reason, current_va, g_esp, (unsigned long long)entries,
          (unsigned long long)g_icall_count);
@@ -220,6 +242,7 @@ _Noreturn void ngb_stop(const char *reason, uint32_t detail)
     unsigned n = entries < 32 ? (unsigned)entries : 32;
     for (unsigned i = 0; i < n; ++i)
         note("[RECENT] %08x", recent[(entries - n + i) % 32]);
+#endif
     longjmp(stop_context, 1);
 }
 
@@ -275,15 +298,21 @@ static void checkpoint_event(uint32_t va)
         ngb_enable_title_display();
 #endif
     }
+#ifndef NGB_FAULT_ONLY
     if (va == 0x003cc310u) note("[D3D] Direct3D_CreateDevice entry=%08x", va);
     if (entries <= 48) note("[ENTER] %08x", va);
+#endif
 }
 
 void ngb_checkpoint(uint32_t va)
 {
+#ifdef NGB_FAULT_ONLY
+    if (__builtin_expect(va == 0x0017a010u || va == 0x0031dc50u, 0))
+#else
     current_va = va;
     recent[entries++ % 32] = va;
     if (__builtin_expect(entries <= 48 || va == 0x0017a010u || va == 0x0031dc50u || va == 0x003cc310u, 0))
+#endif
         checkpoint_event(va);
     // The shared poll checks cancellation and the boot deadline every 256 tickets,
     // including tight loops that never reach another function entry.
@@ -419,10 +448,12 @@ uintptr_t ngb_guest_pointer(uint32_t va, size_t bytes)
     if (ngb_contiguous_in_pool(va)) {
         void *pointer = ngb_contiguous_pointer(va, bytes);
         if (!pointer) ngb_stop("unallocated contiguous memory", va);
+#ifndef NGB_FAULT_ONLY
         if (!reported_contiguous_access && bytes) {
             note("[MEMORY] first guest access va=%08x bytes=%zu function=%08x", va, bytes, current_va);
             reported_contiguous_access = 1;
         }
+#endif
         return (uintptr_t)pointer;
     }
     if (ngb_nv2a_contains(va)) {
@@ -489,7 +520,10 @@ uint32_t ngb_graphics_guest_call(uint32_t routine, const uint32_t *arguments, un
     recomp_func_t fn = recomp_lookup(routine);
     if (!fn) ngb_stop("unresolved graphics callback", routine);
     RecompRegs saved = g_regs;
-    uint32_t saved_va = current_va, saved_ordinal = pending_ordinal;
+    uint32_t saved_ordinal = pending_ordinal;
+#ifndef NGB_FAULT_ONLY
+    uint32_t saved_va = current_va;
+#endif
     int outer = delivering_callback;
     delivering_callback = 1;
     /* A callback can run while an API hook owns a register snapshot. Use a
@@ -505,7 +539,9 @@ uint32_t ngb_graphics_guest_call(uint32_t routine, const uint32_t *arguments, un
     uint32_t result = g_eax;
     --depth;
     g_regs = saved;
+#ifndef NGB_FAULT_ONLY
     current_va = saved_va;
+#endif
     pending_ordinal = saved_ordinal;
     delivering_callback = outer;
 #ifdef NGB_DIRECT3D
@@ -526,7 +562,9 @@ static uint32_t run_callback(uint32_t routine, uint8_t irql, const uint32_t *arg
     uint32_t saved_ordinal = pending_ordinal;
     bool saved_if = interrupt_enabled;
     RecompRegs saved = g_regs;
+#ifndef NGB_FAULT_ONLY
     uint32_t saved_va = current_va;
+#endif
     /* Dedicated stack/SEH chain; never overwrite the interrupted guest frame. */
     memcpy((void *)ngb_guest_pointer(0x4400, 0x100),
            (void *)ngb_guest_pointer(g_fs_base, 0x100), 0x100);
@@ -555,7 +593,9 @@ static uint32_t run_callback(uint32_t routine, uint8_t irql, const uint32_t *arg
     if (g_esp != 0x03eff000) ngb_stop("unbalanced guest callback stack", routine);
     uint32_t result = g_eax;
     g_regs = saved;
+#ifndef NGB_FAULT_ONLY
     current_va = saved_va;
+#endif
     pending_ordinal = saved_ordinal;
     interrupt_enabled = saved_if;
     return result;
@@ -641,7 +681,9 @@ static int quiet_poll(uint64_t ticket)
         choose_worker(now / 100, deadline / 100, &skipped) != running_worker)
         return 0;
     if (atomic_load(&cancel) || now_ns() > deadline) return 0;
+#ifndef NGB_FAULT_ONLY
     skipped_event_waits += skipped;
+#endif
 #ifdef NGB_NATIVE_DIAG
     ngb_d3d_record_quiet_poll();
 #endif
@@ -667,7 +709,7 @@ void ngb_graphics_wait_until(uint64_t nanoseconds)
     workers[running_worker].wake_tick = previous;
 }
 
-#if defined(__SWITCH__) && defined(NGB_DIRECT3D)
+#if defined(__SWITCH__) && defined(NGB_DIRECT3D) && !defined(NGB_FAULT_ONLY)
 void ngb_profile_work_counts(uint64_t *entry_count, uint64_t *poll_count, uint64_t *switches, uint64_t *skips)
 {
     *entry_count = entries;
@@ -719,9 +761,11 @@ static void critical_section(uint32_t ordinal)
 static void kernel_call(void)
 {
     uint32_t ordinal = pending_ordinal;
+#ifndef NGB_FAULT_ONLY
     /* Keep frequent allocator locks and page lookups from hiding later events. */
     if (ordinal >= 512 || syscall_seen[ordinal]++ < 12)
         note("[KERNEL] %u %s caller=%08x", ordinal, ngb_kernel_name(ordinal), read32(g_esp));
+#endif
     if (ordinal==169 || ordinal==170) { kernel_stack(ordinal); return; }
     if (ordinal==238) { yield_worker(); g_eax=0; g_esp+=4; return; }
     if (ordinal==99) {
@@ -980,7 +1024,10 @@ static void kernel_call(void)
             ngb_stop("invalid synchronized interrupt callback",routine);
         /* May already be on the DPC stack. Run the stdcall on this stack
          * at the interrupt's IRQL so its driver state cannot be reentered. */
-        uint32_t stack=g_esp, caller=current_va;
+        uint32_t stack=g_esp;
+#ifndef NGB_FAULT_ONLY
+        uint32_t caller=current_va;
+#endif
         int outer_callback=delivering_callback;
         delivering_callback=1;
         MEM8(g_fs_base+0x24)=(uint8_t)level;
@@ -989,7 +1036,9 @@ static void kernel_call(void)
         fn();
         if (g_esp!=stack) ngb_stop("unbalanced synchronized callback",routine);
         pending_ordinal=ordinal;
+#ifndef NGB_FAULT_ONLY
         current_va=caller;
+#endif
         MEM8(g_fs_base+0x24)=previous;
         delivering_callback=outer_callback;
         g_eax &= 255u;
@@ -1479,11 +1528,18 @@ static void initialize_thread(void)
 
 int ngb_boot(const char *path, FILE *log)
 {
+#ifdef NGB_FAULT_ONLY
+    (void)log;
+    /* Software colour conversion is expected on the console. */
+    av_log_set_level(AV_LOG_ERROR);
+    menu_cursor = UINT32_MAX;
+#else
     boot_log = log;
     log_lines = 0;
     menu_cursor = UINT32_MAX;
     memset(syscall_seen,0,sizeof(syscall_seen));
     reported_contiguous_access = 0;
+#endif
     page_zero_pins=0;
     memset(physical_page_zero, 0, sizeof(physical_page_zero));
     stopped_status = NGB_BOOT_UNSUPPORTED;
@@ -1495,9 +1551,14 @@ int ngb_boot(const char *path, FILE *log)
     ngb_loading_set_progress(0, NGB_LOADING_READ_CACHE);
     atomic_store(&title_display_enabled, false);
 #endif
-    entries = 0; ngb_guest_polls = 0; ngb_poll_mask = 3; thread_count = 0; thunk_count = 0;
+#ifndef NGB_FAULT_ONLY
+    entries = 0;
+#endif
+    ngb_guest_polls = 0; ngb_poll_mask = 3; thread_count = 0; thunk_count = 0;
     g_xbox_code_lo = g_xbox_code_hi = 0;
+#ifndef NGB_FAULT_ONLY
     g_icall_count = g_icall_trace_idx = 0;
+#endif
     memset(locks, 0, sizeof(locks));
     memset(pool_sizes,0,sizeof(pool_sizes));
     memset(shutdown_registrations, 0, sizeof(shutdown_registrations));
@@ -1577,6 +1638,7 @@ int ngb_boot(const char *path, FILE *log)
 int ngb_stop_requested(void) { return atomic_load(&cancel); }
 void ngb_request_stop(void) { atomic_store(&cancel, true); }
 const char *ngb_boot_reason(void) { return stopped_reason; }
+#ifndef NGB_FAULT_ONLY
 /* Only the cooperative guest thread owns a statistics batch. Format and
  * publish the whole report at its frame boundary, not one SD flush per line.
  * Other threads and non-statistics logs continue to use their normal path. */
@@ -1619,3 +1681,4 @@ void ngb_kernel_log(const char *message) {
         fflush(boot_log);
     } else note("[SERVICE] %s", message);
 }
+#endif

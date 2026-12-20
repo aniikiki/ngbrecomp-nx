@@ -202,11 +202,11 @@ static void shader_module_cache_entry_init(Lru *lru, LruNode *node,
         }
     }
     CompiledShader *compiled = g_malloc0(sizeof(*compiled));
-#ifdef NGB_SWITCH_PGRAPH
+#if defined(NGB_SWITCH_PGRAPH) && !defined(NGB_FAULT_ONLY)
     uint64_t start = ngb_elapsed_ns();
 #endif
     compiled->shader = create_gl_shader(module->key.kind, mstring_get_str(code), kind_str);
-#ifdef NGB_SWITCH_PGRAPH
+#if defined(NGB_SWITCH_PGRAPH) && !defined(NGB_FAULT_ONLY)
     ngb_scene_shader_time(0, ngb_elapsed_ns() - start);
 #endif
     compiled->source = code;
@@ -320,11 +320,11 @@ static void generate_shaders(PGRAPHGLState *r, ShaderBinding *binding)
     ++linked->refs;
     GLuint program = linked->program;
     if (new_program) {
-#ifdef NGB_SWITCH_PGRAPH
+#if defined(NGB_SWITCH_PGRAPH) && !defined(NGB_FAULT_ONLY)
         uint64_t start = ngb_elapsed_ns();
 #endif
         link_program(program);
-#ifdef NGB_SWITCH_PGRAPH
+#if defined(NGB_SWITCH_PGRAPH) && !defined(NGB_FAULT_ONLY)
         ngb_scene_shader_time(1, ngb_elapsed_ns() - start);
 #endif
     }

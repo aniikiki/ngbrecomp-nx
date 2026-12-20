@@ -102,7 +102,9 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         pg->pending_interrupts &= ~val;
 
         if (!(pg->pending_interrupts & NV_PGRAPH_INTR_ERROR)) {
+#ifndef NGB_FAULT_ONLY
             { extern int nv2a_pace_on; extern void nv2a_pace_nop(int begin); if (nv2a_pace_on > 0 && pg->waiting_for_nop) nv2a_pace_nop(0); }
+#endif
             pg->waiting_for_nop = false;
         }
         if (!(pg->pending_interrupts & NV_PGRAPH_INTR_CONTEXT_SWITCH)) {
@@ -121,8 +123,10 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
                               NV_PGRAPH_SURFACE_READ_3D)+1)
                         % PG_GET_MASK(NV_PGRAPH_SURFACE,
                                    NV_PGRAPH_SURFACE_MODULO_3D) );
+#ifndef NGB_FAULT_ONLY
             nv2a_profile_increment();
             { extern int nv2a_pace_on; extern void nv2a_pace_release(void); if (nv2a_pace_on > 0) nv2a_pace_release(); }
+#endif
             pfifo_kick(d);
         }
         break;
@@ -533,6 +537,9 @@ static const struct {
 #undef DEF_METHOD_CASE_4_OFFSET
 #undef DEF_METHOD_CASE_4
 
+#ifdef NGB_FAULT_ONLY
+#define pgraph_method_log(...) ((void)0)
+#else
 /* xboxrecomp: NV2A_METHOD_STATS=1 prints the most frequent methods every
  * 5 s -- what the title is asking the GPU to do, without a trace. */
 static void method_stats(unsigned int graphics_class, unsigned int method)
@@ -687,6 +694,7 @@ static inline __attribute__((always_inline)) void pgraph_method_log(unsigned int
         pgraph_method_log_slow(subchannel, graphics_class, method, parameter);
 }
 
+#endif
 static void pgraph_method_inc(MethodFunc handler, uint32_t end,
                               METHOD_HANDLER_ARG_DECL)
 {
@@ -978,7 +986,9 @@ DEF_METHOD(NV097, NO_OPERATION)
                  NV_PGRAPH_NSOURCE_NOTIFICATION); /* TODO: check this */
     pg->pending_interrupts |= NV_PGRAPH_INTR_ERROR;
     pg->waiting_for_nop = true;
+#ifndef NGB_FAULT_ONLY
     { extern int nv2a_pace_on; extern void nv2a_pace_nop(int begin); if (nv2a_pace_on > 0) nv2a_pace_nop(1); }
+#endif
 
     qemu_mutex_unlock(&pg->lock);
     bql_lock();
@@ -1034,7 +1044,9 @@ DEF_METHOD(NV097, FLIP_STALL)
     trace_nv2a_pgraph_flip_stall();
     d->pgraph.renderer->ops.surface_update(d, false, true, true);
     d->pgraph.renderer->ops.flip_stall(d);
+#ifndef NGB_FAULT_ONLY
     nv2a_profile_flip_stall();
+#endif
     pg->waiting_for_flip = true;
 }
 

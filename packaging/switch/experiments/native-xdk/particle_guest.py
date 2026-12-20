@@ -19,7 +19,7 @@ def link_profile(root, output, link, cc):
     link[1:1] = [str(gate), '-Wl,--wrap=ngb_reg_sub_00123D20,--wrap=ngb_reg_sub_00123D50,--wrap=ngb_reg_sub_00308CE0']
 
 
-def audit(reference, candidate, objdump):
+def audit(reference, candidate, objdump, *, player=False):
     def functions(obj):
         dump = subprocess.check_output([objdump, '-dr', obj], text=True)
         parts = re.split(r'^Disassembly of section ([^:]+):\n', dump, flags=re.M)
@@ -29,7 +29,13 @@ def audit(reference, candidate, objdump):
     added = sorted(new.keys() - old.keys())
     assert not (old.keys() - new.keys()) and all(name.startswith('.text.particle_') for name in added)
     changed = sorted(name for name in old if old[name].strip() != new[name].strip())
-    assert changed == ['.text.sub_001245E0', '.text.sub_001249B0', '.text.sub_00125480'], changed
+    expected = ['.text.sub_001245E0', '.text.sub_001249B0', '.text.sub_00125480']
+    if player:
+        # These two additional dispatch sites use the same checked lookup
+        # with the compiler's indirect-call history removed.
+        expected += ['.text.sub_00128D80', '.text.sub_00130A26']
+        assert not any('g_icall_' in code for code in new.values())
+    assert changed == expected, changed
     data = {'changed_sections': changed, 'native_helpers': added, 'unchanged_sections': len(old) - len(changed),
             'reference_sha256': hashlib.sha256(reference.read_bytes()).hexdigest(),
             'candidate_sha256': hashlib.sha256(candidate.read_bytes()).hexdigest()}

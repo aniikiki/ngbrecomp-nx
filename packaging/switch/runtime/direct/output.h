@@ -58,7 +58,11 @@ void ngb_direct_check_render_error(void);
 void ngb_direct_check_stop(const char*, uint32_t);
 uint64_t ngb_elapsed_ns(void);
 /* Read only on the cooperative guest thread; GPU/render counters stay continuous. */
+#ifdef NGB_FAULT_ONLY
+#define ngb_direct_detail_frame 0
+#else
 extern int ngb_direct_detail_frame;
+#endif
 void ngb_direct_timing_flip(unsigned completed);
 void ngb_direct_draw_time(uint64_t sync_ns, uint64_t record_ns);
 uint64_t ngb_direct_fifo_batched_words(void);
@@ -85,7 +89,18 @@ void ngb_direct_visit_worker(void (*visit)(void*));
 void ngb_direct_forget_worker(void);
 #endif
 void ngb_direct_reset_stats(void);
+#ifdef NGB_FAULT_ONLY
+#define ngb_kernel_log(...) ((void)0)
+#define ngb_direct_render_event(...) ((void)0)
+#define ngb_direct_draw_pairs(...) ((void)0)
+#define ngb_direct_forget_worker() ((void)0)
+#define ngb_direct_mesh_scope(...) ((void)0)
+#define ngb_direct_index_close() ((void)0)
+#define ngb_direct_gpu_time(...) ((void)0)
+#define ngb_direct_stats() ((void)0)
+#else
 void ngb_kernel_log(const char *message);
+#endif
 #ifdef __cplusplus
 }
 #endif
