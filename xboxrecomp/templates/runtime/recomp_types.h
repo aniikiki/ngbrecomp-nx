@@ -387,7 +387,7 @@ uint64_t xbox_ReadTimeStampCounter(void);
 /* x86 port I/O (`in`/`out`) against the MCPX devices the runtime models. */
 uint32_t xbox_PortIn(uint32_t port, int size);
 
-/* Back edge of a busy-wait loop (see the lifter's _is_spin_block): every
+/* Back edge of a busy-wait loop (see the lifter's _spin_marker): every
  * 1024 iterations ask the runtime whether to yield or sleep. */
 /* Every lifted function's first statement: a differential capture point
  * (src/kernel/recomp_capture.c), one load and compare when unused. */
@@ -1397,5 +1397,10 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
  * enumerates every site whether or not it is ever reached. */
 void recomp_unimpl(const char *text, uint32_t va);
 #define RECOMP_UNIMPL(_text, _va) recomp_unimpl((_text), (_va))
+
+/* Traversal markers carry the loop address for builds reusing older objects. */
+#ifndef RECOMP_WALK
+#  define RECOMP_WALK(va) ((void)0)
+#endif
 
 #endif /* RECOMP_TYPES_H */

@@ -77,8 +77,9 @@ inputs += [opening / n for n in ('command-record.py', 'batch-bytes.py')]
 inputs += [seed / n for n in ('materials.recipes','materials.spirv','manifest.json')]
 inputs += [root / 'packaging/switch/runtime/direct' / name for name in
            ('shared_side.S', 'model_walk.S', 'model_translation.S', 'model_transform.S', 'box_strip.c')]
-inputs += [experiment / name for name in ('enrolled.py', 'guarded_guest.py', 'guarded_blocks.py', 'mark_pages.py')]
-inputs += [root / 'packaging/switch/runtime/direct' / name for name in ('player_calls.h', 'game_spans.h', 'game_preserve.S', 'game_exits.h')]
+inputs += [root / 'xboxrecomp/tools/recomp/lifter.py', root / 'xboxrecomp/templates/runtime/recomp_types.h']
+inputs += [experiment / name for name in ('enrolled.py', 'guarded_guest.py', 'guarded_blocks.py', 'mark_pages.py', 'profile_walks.py')]
+inputs += [root / 'packaging/switch/runtime/direct' / name for name in ('player_calls.h', 'game_spans.h', 'game_preserve.S', 'game_exits.h', 'mission_scan.h')]
 inputs += [root / 'packaging/switch/runtime/direct' / name for name in ('game_audio.h', 'game_channel.c')]
 manifest = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
 manifest['material_cache'] = compatibility()

@@ -221,7 +221,6 @@ static void sorted_commands(uint32_t commands) {
                 mesh_poll();
                 ebx = eax;
                 eax = MEM32(ebx + 12);
-                if (eax) RECOMP_SPIN(0x00307bf5u);
             }
         }
         mesh_poll();

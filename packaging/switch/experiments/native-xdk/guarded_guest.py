@@ -9,6 +9,7 @@ import subprocess
 
 from enrolled import SOURCE_DIGEST, UNITS
 from guarded_blocks import transform
+from profile_walks import remove_profile_counters
 
 PARTS = 5
 STACK = re.compile(r'\b(S?MEM(?:32|8|16|F))\((e[bs]p)(?: ([+-]) (0x[0-9A-Fa-f]+|\d+))?\)')
@@ -111,10 +112,14 @@ def compile_guest(root, directory, direct, intercepted, *, instrument=False, pla
              '-fno-optimize-sibling-calls', '-I' + str(base / 'gen')]
     if player:
         flags += ['-DNGB_FAULT_ONLY', '-include', str(direct / 'player_calls.h')]
+    training = [] if instrument else samples(directory)
+    # Profile collection and use must expose the same control flow to GCC.
+    # Only the offline collector executes the instrumented version.
+    if instrument or training:
+        flags.append('-DRECOMP_WALK=RECOMP_SPIN')
     script = once(script, ' sp.run(c,cwd=w,check=True)',
                   f' c[-1:-1]={flags!r}\n c[-1]=str(o/n)\n sp.run(c,cwd=w,check=True)')
     script = once(script, 't in pure', "t in ('ngb_preserve_scalar','ngb_preserve_poll','ngb_model_midpoint','ngb_model_blend') or t in pure")
-    training = [] if instrument else samples(directory)
     if training:
         # GCC mirrors the absolute output directory under -fprofile-dir.
         nested = directory / 'profiles' / directory.relative_to('/')
@@ -126,7 +131,15 @@ def compile_guest(root, directory, direct, intercepted, *, instrument=False, pla
     subprocess.run(['python3', '-c', script], env=env, check=True)
     subprocess.run(['python3', str(abi / 'gates.py')], env=env, check=True)
     for part in range(PARTS):
-        asm = (directory / f'recomp_{part:04}.c.gated.s').read_text()
+        name = f'recomp_{part:04}.c'
+        listing = directory / (name + '.gated.s')
+        asm = listing.read_text()
+        if training:
+            cleaned = remove_profile_counters((directory / name).read_text(), asm)
+            if cleaned != asm:
+                listing.write_text(cleaned)
+                subprocess.run(['/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc', '-c',
+                                listing, '-o', directory / (name + '.o')], check=True)
         if re.search(r'\b(ngb_address_unproven|brk|udf)\b', asm):
             raise ValueError(f'Unverified access in register group {part}')
 
@@ -154,7 +167,7 @@ def build_inputs(root):
     page = root / 'build/switch-runtime/core-perf/opening-full-page'
     generated = root / 'build/switch-runtime/gen'
     sources = ([direct / n for n in ('player_calls.h', 'game_spans.h', 'game_preserve.S', 'game_exits.h', 'model_lookup.S')] +
-               [entry / n for n in ('enrolled.py', 'guarded_guest.py', 'guarded_blocks.py', 'mark_pages.py')] +
+               [entry / n for n in ('enrolled.py', 'guarded_guest.py', 'guarded_blocks.py', 'mark_pages.py', 'profile_walks.py')] +
                [abi / 'compile.py', abi / 'gates.py'] +
                [direct.parent / n for n in ('switch_guest_regs.h', 'runtime.h', 'player_diagnostics.h',
                                             'vm.h', 'arm_math.h')] +

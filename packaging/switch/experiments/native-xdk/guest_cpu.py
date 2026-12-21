@@ -39,6 +39,12 @@ def verify_player_calls(binary, symbol_file, intercepted):
         if count != expected:
             raise ValueError(f'{source} has {count} branches to {target}, expected {expected}')
 
+    # A stale retained object can reintroduce a counter even after a new
+    # lift. Check the mission scan, two hot searches and the render list.
+    for address in ('002FB900', '00034A10', '00016270', '00307B80'):
+        check('ngb_reg_sub_' + address, 'recomp_spin_pause', 0)
+    check('ngb_reg_sub_0037DAAE', 'recomp_spin_pause')
+
     for address in intercepted:
         entry = f'sub_{address:08X}'
         # Named hooks first dispatch through the public D3D wrapper.
@@ -228,11 +234,15 @@ def link_cpu(root, output, link, cc, mode=()):
     return replacements
 
 
-def _body(source, address, digest):
+def _retained_body(source, address):
     label = 'ngb_reg_sub_' + address
     start = source.index(label + ':\n')
     end = source.index('\t.size\t' + label + ',', start)
-    body = source[start:end]
+    return source[start:end]
+
+
+def _body(source, address, digest):
+    body = _retained_body(source, address)
     # Live registers and the epilogues must match the retained PGO allocation.
     if hashlib.sha256(body.encode()).hexdigest() != digest:
         raise ValueError(f'Retained guest body changed at {address}')
@@ -240,16 +250,17 @@ def _body(source, address, digest):
 
 
 def prepare_pose(source):
-    # Removing the three earlier indirect-call traces renumbers every
-    # local label by two. Verify the complete body before applying either hook.
-    original = 'd104fe6ed1c5efd2b7d6363c6c872a97ef77454fa5284e90de69acaaef7c03ad'
-    clean = 'cf425d80a6e0661873b6c829418cd645bd763786fe01a82ba5f8e37711f40721'
-    try:
-        body = _body(source, '0013D330', clean)
-        delta = 2
-    except ValueError:
-        body = _body(source, '0013D330', original)
-        delta = 0
+    # Earlier indirect-call traces and two traversal counters change the
+    # numbering of every local label. Verify the whole body for each layout.
+    layouts = {
+        'd104fe6ed1c5efd2b7d6363c6c872a97ef77454fa5284e90de69acaaef7c03ad': 0,
+        'cf425d80a6e0661873b6c829418cd645bd763786fe01a82ba5f8e37711f40721': 2,
+        '78868b57e740a6effab1d7a4291cbae296d8376a0ad5688b8dd8815aa83ebafc': -2,
+    }
+    body = _retained_body(source, '0013D330')
+    delta = layouts.get(hashlib.sha256(body.encode()).hexdigest())
+    if delta is None:
+        raise ValueError('Retained guest body changed at 0013D330')
     # The loop poll immediately preceding this label spills x2 at sp+56.
     # Use its slot and keep the same live helper registers. A prepared call
     # rejoins the original return-address store with the host pointer in x0.

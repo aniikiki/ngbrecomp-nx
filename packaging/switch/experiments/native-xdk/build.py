@@ -23,6 +23,8 @@ full = base / 'core-perf/opening-full-page'
 
 player = '--player' in sys.argv
 if sys.argv[1] == 'guest':
+    if 'RECOMP_WALK(0x002FB953u)' not in (base / 'gen/recomp_0027.c').read_text():
+        raise ValueError('Stale guest loop markers. Run packaging/switch/build-runtime.sh host --generate.')
     # Strict coverage includes unnamed library entries, not only the 94 API hooks.
     counts = {}
     for unit in (44, 45):
@@ -81,9 +83,8 @@ if sys.argv[1] == 'guest':
     build_material_guest(root, out, player=player)
     from guarded_guest import compile_guest
     compile_guest(root, out / 'guarded', runtime / 'direct', counts, player=player)
-    if player:
-        from player_dispatch import compile_dispatch
-        compile_dispatch(root, out)
+    from player_dispatch import compile_dispatch
+    compile_dispatch(root, out, player=player)
     print('Intercepted', len(counts), 'D3D library entries; material bridges retain the shipped PGO object.')
 elif sys.argv[1] == 'host':
     control = '--control' in sys.argv
@@ -110,10 +111,12 @@ elif sys.argv[1] == 'host':
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, path
         manifest[path.name] = path
     assert len(manifest) == 47
+    regs = []
     for i, value in enumerate(link):
         if 'ngb_boot_code.dir/' in value and re.search(r'recomp_\d{4}\.o$', value):
             name = Path(value).stem + '.c.o'
             link[i] = str(out / name if not control and name in ('recomp_0009.c.o','recomp_0010.c.o','recomp_0016.c.o','recomp_0028.c.o','recomp_0029.c.o','recomp_0044.c.o','recomp_0045.c.o') else manifest[name])
+            regs.append(Path(link[i]))
     link[1:1] = [str(full / 'entry.o'), str(full / 'gates.o'), str(base / 'native-regs/checkpoint.o')]
     prologue_flags = []
     if not control:
@@ -124,7 +127,9 @@ elif sys.argv[1] == 'host':
                           '-DNGB_PROLOGUE_CLEAR=ngb_reg_sub_00231EB0']
         link_disc_archives(root, out, link)
         from guest_cpu import link_cpu
-        link_cpu(root, out, link, "cc")
+        from player_dispatch import link_dispatch
+        checked = link_cpu(root, out, link, "cc")
+        link_dispatch(out, out, link, 'cc', [checked.get(obj, obj) for obj in regs], player=player)
         from particle_guest import link_packets
         link_packets(root, out, link, "cc")
         from menu_profile import link_button_prompts, link_menu_profile
@@ -252,7 +257,7 @@ elif sys.argv[1] == 'host':
                runtime / 'direct/game_vectors.c', runtime / 'direct/game_lights.c',
                runtime / 'arm_math.h', runtime / 'switch_guest_regs.h',
                runtime / 'direct/model_matrix.S', runtime / 'direct/model_pool.S', runtime / 'direct/model_lookup.S',
-               runtime / 'direct/model_angle.h', runtime / 'direct/contact_bounds.S',
+               runtime / 'direct/model_angle.h', runtime / 'direct/contact_bounds.S', runtime / 'direct/mission_scan.h',
                runtime / 'direct/actor_scan.S', runtime / 'direct/game_triangle.c', runtime / 'direct/contact_pose.c']
     inputs += [runtime / 'direct' / n for n in ('game_spans.h', 'game_preserve.S', 'game_exits.h')]
     inputs += [runtime / 'direct/game_channel.c', runtime / 'direct/game_audio.h']

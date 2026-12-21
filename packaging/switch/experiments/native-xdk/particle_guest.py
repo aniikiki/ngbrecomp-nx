@@ -35,6 +35,9 @@ def audit(reference, candidate, objdump, *, player=False):
         # with the compiler's indirect-call history removed.
         expected += ['.text.sub_00128D80', '.text.sub_00130A26']
         assert not any('g_icall_' in code for code in new.values())
+    for name in ('.text.sub_00134070', '.text.sub_00136A40'):
+        assert 'recomp_spin_pause' in old[name] and 'recomp_spin_pause' not in new[name]
+        expected.append(name)
     assert changed == expected, changed
     data = {'changed_sections': changed, 'native_helpers': added, 'unchanged_sections': len(old) - len(changed),
             'reference_sha256': hashlib.sha256(reference.read_bytes()).hexdigest(),

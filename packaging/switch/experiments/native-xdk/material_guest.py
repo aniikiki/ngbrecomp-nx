@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+from profile_walks import remove_profile_counters
 
 
 def mesh_asset_hooks(source):
@@ -46,6 +47,10 @@ def build(root, out, *, player=False):
     retained = out.parent / 'native-material-pgo'
     source = source[:start] + 'out=Path(' + repr(str(retained)) + ')' + source[end:]
     source = source.replace('for u in (2,10,16,28,29)', 'for u in (10,16,28)')
+    # The pinned profile and native anchors need the original control flow.
+    # Strip the traversal counters after the checks, before final assembly.
+    source = source.replace('\n  sp.run(c,cwd=w,check=True)\n',
+                            "\n  c.insert(1, '-DRECOMP_WALK=RECOMP_SPIN')\n  sp.run(c,cwd=w,check=True)\n")
     source = source.replace("for f in out.glob('recomp_*.s'):f.unlink()", '')
     saved = sys.argv
     try:
@@ -62,7 +67,7 @@ def build(root, out, *, player=False):
     assert digest(retained / reference.name) == digest(reference), 'Contact PGO object differs'
     contacts = prepare_contacts((retained / (name + '.gated.s')).read_text(), root / 'packaging/switch/runtime/direct')
     assembly = out / (name + '.contact.s')
-    assembly.write_text(contacts)
+    assembly.write_text(remove_profile_counters((root / 'build/switch-runtime/gen' / name).read_text(), contacts))
     compiler = '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc'
     submitted = out / (name + '.contact.o')
     subprocess.run([compiler, '-c', assembly, '-o', submitted], check=True)
@@ -176,7 +181,8 @@ def build(root, out, *, player=False):
     assembly = out / (name + '.material.s')
     source = prepare_matrices(source, root / 'packaging/switch/runtime/direct')
     source = prepare_model_pool(source, root / 'packaging/switch/runtime/direct')
-    assembly.write_text(mesh_asset_hooks(source) + ''.join(bridges))
+    source = mesh_asset_hooks(source) + ''.join(bridges)
+    assembly.write_text(remove_profile_counters((root / 'build/switch-runtime/gen' / name).read_text(), source))
     subprocess.run(['/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc', '-c', assembly,
                     '-o', out / (name + '.o')], check=True)
     (out / 'material-guest.json').write_text(json.dumps({

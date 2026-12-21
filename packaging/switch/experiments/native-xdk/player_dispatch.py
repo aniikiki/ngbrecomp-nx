@@ -1,4 +1,4 @@
-"""Rebuild just the generated functions with unconditional trace writes.
+"""Rebuild functions with unconditional trace writes or obsolete wait counters.
 
 The other functions retain their register ABI, verified PGO code and native
 shortcuts. Original objects are never modified. Unreachable weak copies are
@@ -25,11 +25,13 @@ def once(text, old, new):
     return text.replace(old, new)
 
 
-def dispatch_source(text, selected):
+def dispatch_source(text, selected, *, rebuild_walks=True, player=True):
     def keep(match):
         body = match[0]
-        if ('RECOMP_ICALL_SAFE_AT(' not in body and 'ngb_kernel_log(' not in body
-                and 'ngb_direct_mesh_scope(' not in body) or match[1][4:] in selected:
+        walk = rebuild_walks and 'RECOMP_WALK(' in body
+        trace = player and any(token in body for token in
+                               ('RECOMP_ICALL_SAFE_AT(', 'ngb_kernel_log(', 'ngb_direct_mesh_scope('))
+        if not (walk or trace) or match[1][4:] in selected:
             return ''
         return body
 
@@ -37,6 +39,8 @@ def dispatch_source(text, selected):
                         'void sub_001A0BB0(void)')
     text = text.replace('void sub_0032A293(void) { extern void ngb_switch_fiber(void); ngb_switch_fiber(); }', '')
     text = FUNCTION.sub(keep, text)
+    if not player:
+        return text
     if 'ngb_kernel_log(' in text:
         # This diagnostic was inserted by the original generator in the
         # DirectSound teardown loop. Preserve its polls and status reads.
@@ -59,7 +63,21 @@ def dispatch_source(text, selected):
     return text
 
 
-def compile_dispatch(root, native):
+def mission_scan(text, runtime):
+    # During the scan only AL advances. The next scalar comparison sets
+    # EBP and the flags before either can be observed. Keep short scans
+    # scalar and only try grouping after the first four successful steps.
+    start = text.index('void sub_002FB900(void)\n{')
+    body = text[start:text.index('\n}', start) + 2]
+    if hashlib.sha256(body.encode()).hexdigest() != '1f09be5ae3568bdaa50eb4278fd52eb21f890b11b2a0ca437e76de2ae90d1ef9':
+        raise ValueError('Mission scan or polling contract changed')
+    header = (runtime / 'direct/mission_scan.h').read_text()
+    text = once(text, '#include <math.h>', '#include <math.h>\n' + header)
+    loop = 'loc_002FB953: ; ngb_guest_block_poll();'
+    return once(text, loop, loop + '\n    if (LO8(eax) == 4) SET_LO8(eax, ngb_mission_prefix(esi, 4));')
+
+
+def compile_dispatch(root, native, *, player=True):
     directory = native / 'dispatch'
     directory.mkdir(exist_ok=True)
     runtime = root / 'packaging/switch/runtime'
@@ -72,7 +90,12 @@ def compile_dispatch(root, native):
         if unit in (9, 44, 45):  # already rebuilt in full with player_calls.h
             continue
         name = f'recomp_{unit:04}.c'
-        text = dispatch_source((base / 'gen' / name).read_text(), selected)
+        # The three trained units are rebuilt with native hooks. Their
+        # counters are removed after GCC has applied the original profiles.
+        text = dispatch_source((base / 'gen' / name).read_text(), selected,
+                               rebuild_walks=unit not in (10, 16, 28), player=player)
+        if unit == 27:
+            text = mission_scan(text, runtime)
         funcs = set(FUNCTION.findall(text))
         if not funcs:
             continue
@@ -88,26 +111,29 @@ def compile_dispatch(root, native):
     assert count == 1
     script = script.replace(r'(?:sub_|d3d_orig_)[0-9A-F]+', r'(?:(?:sub_|d3d_orig_)[0-9A-F]+|xbe_entry_point)')
     script = once(script, 'ex.map(build,units)', f'ex.map(build,{names!r})')
-    flags = ['-DNGB_FAULT_ONLY', '-include', str(runtime / 'direct/player_calls.h'), '-I' + str(base / 'gen'),
-             '-O3', '-mtune=cortex-a57', '-ffp-contract=off', '-fno-fast-math', '-fno-ipa-cp-clone']
+    flags = ['-I' + str(base / 'gen'), '-O3', '-mtune=cortex-a57', '-ffp-contract=off',
+             '-fno-fast-math', '-fno-ipa-cp-clone']
+    if player:
+        flags[:0] = ['-DNGB_FAULT_ONLY', '-include', str(runtime / 'direct/player_calls.h')]
     script = once(script, ' sp.run(c,cwd=w,check=True)',
                   f' c[-1:-1]={flags!r}\n c[-1]=str(o/n)\n sp.run(c,cwd=w,check=True)')
     env = dict(os.environ, NGB_REG_OUT=str(directory), NGB_REG_PROFILE='')
     sp.run(['python3', '-c', script], env=env, check=True)
-    # Keep the native mesh and render-list dispatchers as the public entries.
-    # Their C fallbacks, including local recursion, now use the clean bodies.
-    mesh = directory / 'recomp_0028.c.s'
-    text = mesh.read_text()
-    for address in PRIVATE:
-        name = 'ngb_reg_sub_' + address
-        text = re.sub(r'\b' + name + r'\b', name + '_player', text)
-        expected.remove(name)
-        expected.add(name + '_player')
-    for address, kind in [('0030B7E0', 'fixed'), ('0030BA30', 'texture')]:
-        target = 'ngb_reg_sub_' + address
-        assert '\tbl\t' + target in text
-        text = text.replace('\tbl\t' + target + '\n', '\tbl\tngb_material_' + kind + '_bridge\n')
-    mesh.write_text(text)
+    if player:
+        # Keep the native mesh and render-list dispatchers as the public entries.
+        # Their C fallbacks, including local recursion, now use the clean bodies.
+        mesh = directory / 'recomp_0028.c.s'
+        text = mesh.read_text()
+        for address in PRIVATE:
+            name = 'ngb_reg_sub_' + address
+            text = re.sub(r'\b' + name + r'\b', name + '_player', text)
+            expected.remove(name)
+            expected.add(name + '_player')
+        for address, kind in [('0030B7E0', 'fixed'), ('0030BA30', 'texture')]:
+            target = 'ngb_reg_sub_' + address
+            assert '\tbl\t' + target in text
+            text = text.replace('\tbl\t' + target + '\n', '\tbl\tngb_material_' + kind + '_bridge\n')
+        mesh.write_text(text)
     # Generate only gates for this build's fresh assembly.
     script = (abi / 'gates.py').read_text().split('with cf.ThreadPoolExecutor')[0]
     script += '\nfor name in ' + repr(names) + ': build(old / (name + ".s"))\n'
@@ -123,14 +149,18 @@ def compile_dispatch(root, native):
         sha256=hashlib.sha256(obj.read_bytes()).hexdigest()), indent=2) + '\n')
 
 
-def link_dispatch(native, output, link, cc, regs):
+def link_dispatch(native, output, link, cc, regs, *, player=True):
     compiler = Path(cc)
     prefix = str(compiler)[:-3] if compiler.name.endswith('-gcc') else ''
     directory = native / 'dispatch'
     obj = directory / 'dispatch.o'
     data = json.loads((directory / 'dispatch.json').read_text())
     assert hashlib.sha256(obj.read_bytes()).hexdigest() == data['sha256']
-    wanted = set(data['entries']) - {'ngb_reg_sub_' + a + '_player' for a in PRIVATE}
+    entries = set(data['entries'])
+    private = {'ngb_reg_sub_' + a + '_player' for a in PRIVATE}
+    if 'ngb_reg_sub_002FB900' not in entries or (entries & private) != (private if player else set()):
+        raise ValueError('Stale or incompatible guest dispatch. Rebuild the guest for this target.')
+    wanted = entries - private
     listing = sp.check_output([prefix+'nm', '-A', '-g', '--defined-only', *regs], text=True)
     owners = defaultdict(list)
     for row in listing.splitlines():
@@ -143,7 +173,7 @@ def link_dispatch(native, output, link, cc, regs):
     for path, names in owners.items():
         dest = output / ('clean-' + path.name)
         source = path
-        if path.name == 'recomp_0028.c.o':
+        if player and path.name == 'recomp_0028.c.o':
             # Export just the two native material bridges to the rebuilt
             # mesh fallback. Keep recursive render-list calls on its private ABI.
             mesh = (native / 'recomp_0028.c.material.s').read_text()
@@ -163,6 +193,13 @@ def link_dispatch(native, output, link, cc, regs):
         link[link.index(str(path))] = str(dest)
         replaced[path] = dest
 
+    if player:
+        link_player_gates(native, output, link, cc)
+    link.insert(1, str(obj))
+    return [replaced.get(p, p) for p in regs] + [obj]
+
+
+def link_player_gates(native, output, link, cc):
     # The original gates share one text section. Remove dead probe gates so
     # that their relocations cannot pull legacy instrumentation from archives.
     page = native.parent / 'opening-full-page'
@@ -175,5 +212,3 @@ def link_dispatch(native, output, link, cc, regs):
     source.write_text(gates)
     sp.run([cc, '-c', source, '-o', source.with_suffix('.o')], check=True)
     link[link.index(str(page / 'gates.o'))] = str(source.with_suffix('.o'))
-    link.insert(1, str(obj))
-    return [replaced.get(p, p) for p in regs] + [obj]

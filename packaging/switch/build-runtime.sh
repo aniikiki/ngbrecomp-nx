@@ -18,7 +18,10 @@ if [ ! -f "$xbe" ]; then
 fi
 hash=$(shasum -a 256 "$xbe" | cut -d ' ' -f 1)
 previous=$(cat "$out/gen-raw/input.sha256" 2>/dev/null || true)
-if [ "${2:-}" = --generate ] || [ "$previous" != "$hash" ] || [ ! -f "$out/gen-raw/recomp_dispatch.c" ]; then
+# The same disc can produce different loop markers after a recompiler update.
+lift=$(cat "$root/xboxrecomp/tools/recomp/lifter.py" "$root/xboxrecomp/templates/runtime/recomp_types.h" | shasum -a 256 | cut -d ' ' -f 1)
+previous_lift=$(cat "$out/gen-raw/lift.sha256" 2>/dev/null || true)
+if [ "${2:-}" = --generate ] || [ "$previous" != "$hash" ] || [ "$previous_lift" != "$lift" ] || [ ! -f "$out/gen-raw/recomp_dispatch.c" ]; then
     # Re-run analysis before lifting, including the repository's indirect-call seeds.
     bash "$root/tools/pipeline.sh" "${NGB_ISO:-$root/disc/Ninja Gaiden Black.iso}" > "$out/pipeline.log" 2>&1
     (
@@ -28,6 +31,7 @@ if [ "${2:-}" = --generate ] || [ "$previous" != "$hash" ] || [ ! -f "$out/gen-r
             --gen-dir "$out/gen-raw"
     ) > "$out/generate-runtime.log" 2>&1
     printf '%s\n' "$hash" > "$out/gen-raw/input.sha256"
+    printf '%s\n' "$lift" > "$out/gen-raw/lift.sha256"
 fi
 python3 "$root/packaging/switch/runtime/prepare.py"
 if [ ! -f "$root/xboxrecomp/third_party/nv2a_vsh_cpu/src/nv2a_vsh_cpu.c" ] || [ ! -f "$root/xboxrecomp/third_party/xxHash/xxhash.h" ] || [ ! -f "$root/xboxrecomp/third_party/stb/stb_dxt.h" ]; then

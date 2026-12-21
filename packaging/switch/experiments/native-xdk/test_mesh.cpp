@@ -20,6 +20,7 @@ double g_fp_stack[8]; unsigned g_fp_top;
 #define CMP_BE(a,b) ((a)<=(b))
 #define CMP_LE(a,b) ((a)<=(b))
 #define RECOMP_SPIN(a) ((void)0)
+#define RECOMP_WALK(a) ((void)0)
 #define SET_LO8(a,b) ((a)=((a)&0xffffff00u)|uint8_t(b))
 #define SMEM8(a) int8_t(MEM8(a))
 #define SX8(a) uint32_t(int32_t(int8_t(a)))

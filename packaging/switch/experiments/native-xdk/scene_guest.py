@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import json
 import subprocess
+from profile_walks import remove_profile_counters
 
 
 def prepare_bounds(source, runtime):
@@ -77,7 +78,7 @@ def install(root, out, retained):
     source = prepare_lookups(source, root / 'packaging/switch/runtime/direct')
     source = prepare_bounds(source, root / 'packaging/switch/runtime/direct')
     dest = out / (name + '.scene.s')
-    dest.write_text(source)
+    dest.write_text(remove_profile_counters((root / 'build/switch-runtime/gen' / name).read_text(), source))
     obj = out / (name + '.o')
     subprocess.run(['/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcc', '-c', dest, '-o', obj], check=True)
     (out / 'scene-guest.json').write_text(json.dumps({
