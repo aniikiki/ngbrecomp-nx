@@ -1,0 +1,1 @@
+../../player/native/registers.py

@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-pip bison flex curl ca-certificates pkg-config git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --break-system-packages --no-cache-dir 'meson>=1.4' mako pyyaml
+RUN python3 -m pip install --break-system-packages --no-cache-dir meson==1.12.1 mako==1.4.3 pyyaml==6.0.3
 
 # Rust
 ENV RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo
@@ -31,7 +31,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
     && rustc --version && cargo --version
 
 # bindgen: C->Rust FFI for NAK. cbindgen: Rust->C headers for NIL.
-RUN cargo install --locked bindgen-cli cbindgen && bindgen --version && cbindgen --version
+RUN cargo install --locked bindgen-cli@0.73.2 cbindgen@0.29.4 && bindgen --version && cbindgen --version
 
 # rustfmt (I think only needed to prevent meson errors and not actually for compilation)
 RUN rustup component add rustfmt && rustfmt --version

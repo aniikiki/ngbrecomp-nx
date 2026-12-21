@@ -76,7 +76,11 @@ inline uint32_t* WritableBindingHeader(uint32_t va) {
 inline void* HostPtr(uint32_t va, size_t = 1) { return reinterpret_cast<void*>(uintptr_t(va) + uintptr_t(g_xbox_mem_offset)); }
 inline const void* ReadPtr(uint32_t va, size_t bytes) { return HostPtr(va, bytes); }
 #endif
+#ifdef NGB_TEXTURE_HOST_READS
+static inline uint32_t R32(uint32_t va) { uint32_t v; std::memcpy(&v, HostPtr(va, 4), 4); return v; }
+#else
 inline uint32_t R32(uint32_t va) { uint32_t v; std::memcpy(&v, ReadPtr(va, 4), 4); return v; }
+#endif
 inline uint16_t R16(uint32_t va) { uint16_t v; std::memcpy(&v, ReadPtr(va, 2), 2); return v; }
 inline uint8_t R8(uint32_t va) { return *static_cast<const uint8_t*>(ReadPtr(va, 1)); }
 inline void W32(uint32_t va, uint32_t v) { std::memcpy(HostPtr(va, 4), &v, 4); }

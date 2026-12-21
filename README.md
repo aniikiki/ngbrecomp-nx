@@ -2,6 +2,8 @@
 
 这是原版 Xbox《忍者龙剑传 Black》的非官方 Switch 移植版，基于 [Ninja Gaiden Black Recompiled](https://github.com/gamboozino/ngbrecomp)，通过 Switch 的 Homebrew Menu 启动。Switch 适当超频后，主游戏在大多数场景下能以 **720p 60 FPS** 稳定运行（开场的演示动画的平均帧率在59帧以上）。
 
+如需自己编译，请参阅 [Switch 从零构建指南](docs/switch-build.md)。
+
 ## 首次安装
 
 准备好 Switch 版程序 `ngb-startup.nro`，以及你自己的原版 Xbox **美版零售版（NTSC-U）** 游戏镜像。仓库不包含游戏数据。

@@ -14,6 +14,9 @@ set(nv "${NGB_ROOT}/xboxrecomp/src/nv2a_vk")
 set(d3d "${NGB_ROOT}/src/d3d")
 set(volk "${tp}/volk/volk.c")
 if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    # Texture metadata in the 1.01 Switch archive used the checked HostPtr
+    # path for high addresses. Keep that contract local to this unit.
+    set_source_files_properties("${d3d}/gpu/texture.cpp" PROPERTIES COMPILE_DEFINITIONS NGB_TEXTURE_HOST_READS)
     set(NGB_DIRECT_SPIRV "" CACHE FILEPATH "Optional host-generated SPIR-V cache to embed in RomFS")
     set(seed "${NGB_ROOT}/build/switch-runtime/program-romfs/.ngb-spirv")
     if(NGB_DIRECT_SPIRV)

@@ -1,0 +1,17 @@
+{
+  "epoch": "materials-v1-05de271ceb842e3cbfc9",
+  "sha256": {
+    "base/recomp_0002.c.native.gcda": "dff3a146aae5c17bd56ff119513e193859769f75fc132bfc7567eb08feb9e6ca",
+    "base/recomp_0010.c.native.gcda": "1ebc94a0367755611ef4f81eafa8216fb7912dac521eb4531bf1726cb754f73d",
+    "base/recomp_0016.c.native.gcda": "58c5b98aa40ace00b81496c593060a5bf27299d6c21e76488b7e54e512919d9e",
+    "base/recomp_0028.c.native.gcda": "42453d3cf4c1ab4a18721814e6b3ff879ddb3a04870b91901d80c19195985d78",
+    "base/recomp_0029.c.native.gcda": "95b76c2530aa69710eaf0bb2447bfa1b0a1270a8fa90734db63f9183bef527c6",
+    "guarded/recomp_0000.c.native.gcda": "d50532bd1bc5a809134c47e6c32e3e2b9388df75029f3550e129c89329afd757",
+    "guarded/recomp_0001.c.native.gcda": "828c4eaa9dbe5bba6c2dbee761df32e1aee97429581baef91545ee6bea8de5cf",
+    "guarded/recomp_0002.c.native.gcda": "cd3748531e2aa7279f754b438febc49b2403e691086b818e68a7c6378457860f",
+    "guarded/recomp_0003.c.native.gcda": "e054f359a2238c6203b40bfb01acfb197618ba7bbd62c86f075a6deadfc4fecf",
+    "guarded/recomp_0004.c.native.gcda": "7b2678441a310fc4f7c318faf5fd7248dbd7a915593230d03a378dd4fe80b0f8",
+    "materials/materials.recipes": "75f5ad04a01867b905f4b18f87db59dfbd3aada34c49d6b0165bed83287ae580",
+    "materials/materials.spirv": "2b69137a86aa0354d00f7189cb23ecef59561190f4146ea80f69a139bc912df7"
+  }
+}

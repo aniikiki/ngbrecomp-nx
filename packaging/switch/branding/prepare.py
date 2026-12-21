@@ -1,5 +1,6 @@
 """Generate the private build's hbmenu icon and loading art. Needs Pillow."""
 import argparse
+import gzip
 import hashlib
 from pathlib import Path
 from urllib.request import urlopen
@@ -10,7 +11,16 @@ out = root / 'build/switch-runtime/branding'
 out.mkdir(exist_ok=True, parents=True)
 args = argparse.ArgumentParser()
 args.add_argument('--font', type=Path, default=root / 'assets/fonts/LiberationSerif-Bold.ttf')
+args.add_argument('--export-loading', type=Path, help='Export just the Loading mask with --font and exit')
 args = args.parse_args()
+loading_size = (128, 48)
+if args.export_loading:
+    mask = Image.new('L', loading_size)
+    font = ImageFont.truetype(str(args.font), 23, layout_engine=ImageFont.Layout.BASIC)
+    ImageDraw.Draw(mask).text((64, 24), 'Loading', anchor='mm', font=font, fill=255)
+    args.export_loading.write_bytes(gzip.compress(mask.tobytes(), mtime=0))
+    raise SystemExit(0)
+
 original = out / 'original.png'
 data = original.read_bytes() if original.exists() else urlopen(
     'https://raw.githubusercontent.com/MobCat/MobCats-original-xbox-game-list/main/icon/5443/5443000D.png',
@@ -33,8 +43,15 @@ canvas = Image.new('RGB', (1280, 720), bg)
 tile = art.resize((176, 176), Image.Resampling.LANCZOS)
 canvas.paste(tile, (552, 165), tile)
 draw = ImageDraw.Draw(canvas)
-for y, text, size, color in ((406,'NINJA GAIDEN BLACK',44,'#f4f1ed'), (516,'Loading',23,'#c7c3c2')):
-    draw.text((640,y), text, anchor='mm', font=ImageFont.truetype(str(args.font),size), fill=color)
+# Use the same letter spacing whether or not Pillow was built with libraqm.
+title = ImageFont.truetype(str(args.font), 44, layout_engine=ImageFont.Layout.BASIC)
+draw.text((640, 406), 'NINJA GAIDEN BLACK', anchor='mm', font=title, fill='#f4f1ed')
+# Keep the original sans-serif Loading caption without requiring Arial on the host.
+coverage = gzip.decompress(Path(__file__).with_name('loading-caption.gz').read_bytes())
+if len(coverage) != loading_size[0] * loading_size[1]:
+    raise ValueError('Invalid Loading caption data')
+mask = Image.frombytes('L', loading_size, coverage)
+canvas.paste('#c7c3c2', (576, 492, 704, 540), mask)
 draw.rounded_rectangle((608,454,672,457),radius=1,fill='#b33134')
 canvas.save(out / 'loading-preview.png')
 (out / 'loading.rgba').write_bytes(canvas.resize((640,360),Image.Resampling.LANCZOS).convert('RGBA').tobytes())
