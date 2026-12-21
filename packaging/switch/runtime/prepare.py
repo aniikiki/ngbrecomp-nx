@@ -392,6 +392,12 @@ for name in [name for name in staged if name.endswith('.c')]:
         status = 'loc_0031DA70: ;'
         assert s.count(status) == 1
         s = s.replace(status, status + ' eax = ngb_movie_status(eax);')
+    if 'void sub_0019A8B0(void)\n{' in s:
+        # A watched movie can be stopped by the title without another status
+        # poll. Release our decoder before the title frees its two textures.
+        close = 'loc_0019A8B0: ;'
+        assert s.count(close) == 1
+        s = s.replace(close, close + ' ngb_select_movie(0);')
     blocks += n
     staged[name] = s
 assert transfers and blocks

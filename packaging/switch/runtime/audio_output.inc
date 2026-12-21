@@ -5,22 +5,44 @@ enum { GAME_CAP=4096, MOVIE_CAP=65536 };
 static int16_t game_pcm[GAME_CAP][2],movie_pcm[MOVIE_CAP][2];
 typedef struct {int16_t (*pcm)[2];unsigned cap,seen_discard;atomic_uint read,write,discard;} PcmQueue;
 static PcmQueue queues[2]={{.pcm=game_pcm,.cap=GAME_CAP},{.pcm=movie_pcm,.cap=MOVIE_CAP}};
+/* Only the guest producer touches these. The audio worker still sees the
+ * usual single write cursor and needs no movie timing or extra locks. */
+static unsigned movie_tail;
+static int movie_paced;
+uint32_t ngb_pcm_movie_begin(void)
+{
+    movie_tail=atomic_load_explicit(&queues[1].write,memory_order_relaxed);
+    movie_paced=1;
+    return movie_tail;
+}
+void ngb_pcm_movie_publish(uint32_t until)
+{
+    PcmQueue *q=&queues[1];
+    unsigned w=atomic_load_explicit(&q->write,memory_order_relaxed);
+    /* Compare distances so the 32-bit sample clock can wrap. */
+    unsigned next=until-w < movie_tail-w ? until : movie_tail;
+    atomic_store_explicit(&q->write,next,memory_order_release);
+}
 NgbMoviePcmPosition ngb_pcm_movie_position(void)
 {
     return (NgbMoviePcmPosition){
         .read = atomic_load_explicit(&queues[1].read, memory_order_acquire),
-        .written = atomic_load_explicit(&queues[1].write, memory_order_relaxed)
+        .written = movie_paced ? movie_tail : atomic_load_explicit(&queues[1].write, memory_order_relaxed)
     };
 }
 void ngb_pcm_submit(unsigned movie,const int16_t *s,unsigned n){
-    PcmQueue *q=&queues[movie];unsigned w=atomic_load_explicit(&q->write,memory_order_relaxed);
+    PcmQueue *q=&queues[movie];
+    int stage=movie && movie_paced;
+    unsigned w=stage ? movie_tail : atomic_load_explicit(&q->write,memory_order_relaxed);
     unsigned space=q->cap-(w-atomic_load_explicit(&q->read,memory_order_acquire));if(n>space)n=space;
     unsigned pos=w&(q->cap-1),first=q->cap-pos;if(first>n)first=n;
     if(s){memcpy(q->pcm[pos],s,4*first);memcpy(q->pcm,s+2*first,4*(n-first));}
     else{memset(q->pcm[pos],0,4*first);memset(q->pcm,0,4*(n-first));}
-    atomic_store_explicit(&q->write,w+n,memory_order_release);
+    if(stage)movie_tail=w+n;
+    else atomic_store_explicit(&q->write,w+n,memory_order_release);
 }
 void ngb_pcm_flush(unsigned movie){
+    if(movie)movie_paced=0;
     PcmQueue *q=&queues[movie];atomic_store(&q->discard,atomic_load(&q->write));
 }
 static int16_t pcm_clip(int x){return x>32767?32767:x< -32768?-32768:x;}

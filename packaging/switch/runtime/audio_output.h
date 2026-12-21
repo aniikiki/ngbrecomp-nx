@@ -12,3 +12,7 @@ void ngb_pcm_render(int16_t *stereo,unsigned frames);
  * decoding and follow the samples that the output worker has actually taken. */
 typedef struct { uint32_t read, written; } NgbMoviePcmPosition;
 NgbMoviePcmPosition ngb_pcm_movie_position(void);
+/* Guest producer only. Keep decoded movie samples private until their
+ * picture is ready. Flushing the movie discards the unpublished tail. */
+uint32_t ngb_pcm_movie_begin(void);
+void ngb_pcm_movie_publish(uint32_t until);

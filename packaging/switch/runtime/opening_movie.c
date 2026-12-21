@@ -26,7 +26,6 @@
 #include "movie_audio.inc"
 
 static const char *selected;
-static bool guest_prologue;
 static void seq_close(void);
 static unsigned selection_edge;
 static atomic_bool owns_input;
@@ -39,7 +38,8 @@ static const char *const titles[] = {
     "pre_movie5.sfd","pre_movie5_j.sfd","pre_movie6.sfd","pre_movie8.sfd",
     "pre_movie8_j.sfd","pre_movie9.sfd","pre_movie10.sfd","pre_movie10_j.sfd",
     "pre_movie11.sfd","pre_movie11_j.sfd","pre_movie12.sfd","pre_movie13.sfd",
-    "pre_movie13_j.sfd","pre_movie14.sfd",
+    "pre_movie13_j.sfd","pre_movie14.sfd","pre_movie14_j.sfd",
+    "d_aruma.sfd","epi.sfd","cre.sfd",
 };
 static uint64_t selected_ns;
 static atomic_bool playing;
@@ -54,7 +54,19 @@ static bool is_startup_logo(const char *name)
 static void set_movie_input(const char *name)
 {
     selection_edge = ngb_pad_movie_input(is_startup_logo(name));
+    if (name && !is_startup_logo(name)) selection_edge = ngb_start_press_count();
     atomic_store(&owns_input, name != NULL);
+}
+
+static bool skip_story_movie(void)
+{
+    /* The title still handles watched movies and the theater. Only extend
+     * that permission to a fresh Start press, never a menu confirm. */
+#ifdef NGB_PLAYER_BUILD
+    return ngb_switch_setting(34) && selection_edge != ngb_start_press_count();
+#else
+    return false;
+#endif
 }
 
 void ngb_movie_displayed(void)
@@ -65,11 +77,10 @@ void ngb_movie_displayed(void)
 void ngb_select_movie(uint32_t address)
 {
 #ifdef NGB_DIRECT3D
-    if (guest_prologue) ngb_scene_end_prologue();
+    if (selected && !is_startup_logo(selected)) ngb_scene_end_prologue();
 #endif
-    seq_close();
+    if (selected) seq_close();
     selected = NULL;
-    guest_prologue=false;
     char path[256];
     for (unsigned i=0; address && i<sizeof(path); ++i) {
         char c = *(const char *)ngb_guest_pointer(address+i,1);
@@ -80,9 +91,8 @@ void ngb_select_movie(uint32_t address)
             for (unsigned j=0;j<sizeof titles/sizeof titles[0];++j) {
                 if (strcasecmp(name,titles[j])) continue;
                 selected=titles[j];
-                guest_prologue=!strcmp(selected,"ninja_gaiden.sfd");
 #ifdef NGB_DIRECT3D
-                if (guest_prologue) ngb_scene_begin_prologue();
+                if (!is_startup_logo(selected)) ngb_scene_begin_prologue();
 #endif
                 if (NGB_DIAG) selected_ns=ngb_elapsed_ns();
                 break;
@@ -243,34 +253,28 @@ static bool decode_intro(FILE *file, Movie *movie)
 
 uint32_t ngb_movie_status(uint32_t status)
 {
-    /* PREP and PLAYING both identify an initialized game movie session.
-     * Native playback can start at PREP without priming the Xbox decoder. */
-    /* The New Game narration and subtitles are timed and composited by the
-     * title between polls. A blocking native playback here starves that loop. */
-    if (guest_prologue) {
+    if (!selected) return status;
+    /* The title draws each movie quad and dispatches Sofdec commands
+     * between polls. Only the two startup logos bypass that compositor. */
+    if (!is_startup_logo(selected)) {
         if (seq.file) {
-            if (selection_edge==ngb_movie_skip_edges() && seq_playing()) return 2;
-            seq_close(); status=3;
+            if (!skip_story_movie() && seq_playing()) return 2;
+            status=3;
         } else if (status==1 || status==2) {
-            if (selection_edge==ngb_movie_skip_edges()) return status;
+            if (!skip_story_movie()) return status;
             status=3;
         } else if (status==0) return status;
-#ifdef NGB_DIRECT3D
-        ngb_scene_end_prologue();
-#endif
-        guest_prologue=false;
-        selected=NULL;
-        set_movie_input(NULL);
+        ngb_select_movie(0);
         return status;
     }
-    if (!selected || (status!=1 && status!=2)) return status;
+    if (status!=1 && status!=2) return status;
     const char *name=selected;
     selected=NULL;
 #ifndef __SWITCH__
     if (getenv("NGB_TEST_ORIGINAL_MOVIE")) { set_movie_input(NULL); return status; }
 #endif
 #ifdef NGB_PLAYER_BUILD
-    if (is_startup_logo(name) && (ngb_settings_skip_intro() || ngb_returning_to_main_menu())) {
+    if (ngb_settings_skip_intro() || ngb_returning_to_main_menu()) {
         set_movie_input(NULL);
         return 3;
     }
